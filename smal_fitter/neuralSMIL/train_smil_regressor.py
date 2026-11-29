@@ -69,7 +69,21 @@ from smal_fitter.neuralSMIL.data_splits import (
     split_dataset,
     tag_output_dir,
 )
-from smal_fitter.neuralSMIL.ddp_utils import any_rank, check_replicas, ddp_forward, reaches_parameters, zero_loss
+from smal_fitter.neuralSMIL.ddp_utils import (
+    any_rank,
+    check_replicas,
+    ddp_forward,
+    reaches_parameters,
+    train_loader_generator,
+    zero_loss,
+)
+from smal_fitter.neuralSMIL.training_guards import (
+    TrainingDiverged,
+    grad_norm_stats,
+    grad_norm_summary,
+    step_if_finite,
+    update_skip_streak,
+)
 from smal_fitter.fitter import SMALFitter
 from smal_fitter.Unreal2Pytorch3D import return_placeholder_data
 import config
@@ -444,7 +458,9 @@ def create_fractional_train_loader_sv(
     Returns a DataLoader over a deterministic random `train_sub_sampling` subset of
     `train_set`, re-sampled each epoch via seed `seed + epoch` (so all DDP ranks
     agree on the subset). Returns `None` when `train_sub_sampling >= 1.0` so the
-    caller falls back to the full-dataset loader.
+    caller falls back to the full-dataset loader. Under DDP the workers' own random
+    draws (augmentation) are seeded per rank and epoch, see
+    ddp_utils.train_loader_generator; without DDP the loader keeps the default generator.
     """
     if train_sub_sampling >= 1.0:
         return None
@@ -461,6 +477,7 @@ def create_fractional_train_loader_sv(
         num_workers=num_workers,
         pin_memory=pin_memory,
         collate_fn=collate_fn,
+        generator=train_loader_generator(seed, epoch, is_distributed),
     )
     if num_workers > 0:
         loader_kwargs["prefetch_factor"] = prefetch_factor
@@ -489,7 +506,18 @@ def _training_step(model, x_data_batch, y_data_batch, loss_weights):
     return loss, {k: v.detach() if torch.is_tensor(v) else v for k, v in loss_components.items()}
 
 
-def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_weights, is_distributed=False, rank=0):
+def train_epoch(
+    model,
+    train_loader,
+    optimizer,
+    criterion,
+    device,
+    epoch,
+    loss_weights,
+    is_distributed=False,
+    rank=0,
+    skip_streak=0,
+):
     """
     Train the model for one epoch using batch processing.
 
@@ -501,13 +529,22 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
         device: PyTorch device
         epoch: Current epoch number
         loss_weights: Dictionary of loss weights for different components
+        is_distributed: Whether using DDP
+        rank: Process rank
+        skip_streak: Consecutive skipped optimizer steps at the end of the previous epoch (see
+            training_guards.update_skip_streak)
 
     Returns:
-        Tuple of (average training loss, average parameter errors)
+        Tuple of (average training loss, average parameter errors, step statistics). The step statistics hold the
+        skipped optimizer steps of this epoch, the skip_streak to pass to the next epoch, and the pre-clip gradient
+        norms (training_guards.grad_norm_stats). Raises TrainingDiverged when
+        training_guards.MAX_CONSECUTIVE_SKIPPED_STEPS optimizer steps in a row were skipped.
     """
     model.train()
     total_loss = 0.0
     num_batches = 0
+    skipped_steps = 0  # optimizer steps dropped because the gradients were not finite
+    grad_norms = []  # pre-clip gradient norm of every step taken (the epoch summary prints mean, max and clipped steps)
 
     # Track parameter-specific errors
     param_errors = {}
@@ -520,6 +557,9 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
 
     base_model = model.module if is_distributed else model
     param_device = next(model.parameters()).device
+    # Gradient clipping to prevent instability
+    # Use very aggressive clipping for transformer decoder to prevent gradient explosion
+    max_norm = 0.1 if base_model.head_type == "transformer_decoder" else 1.0
     for batch_idx, (x_data_batch, y_data_batch) in enumerate(pbar):
         try:
             # Zero gradients at the start of each batch
@@ -535,13 +575,17 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
             if not (any_rank(has_data, param_device) if is_distributed else has_data):
                 continue
 
-            # Gradient clipping to prevent instability
-            # Use very aggressive clipping for transformer decoder to prevent gradient explosion
-            max_norm = 0.1 if base_model.head_type == "transformer_decoder" else 1.0
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_norm)
-
-            # Update parameters
-            optimizer.step()
+            # Clip and update parameters, unless the gradients are not finite: one such step would turn every weight
+            # into NaN. Under DDP the gradients are all-reduced, so every rank takes the same branch.
+            step_taken = step_if_finite(model, optimizer, max_norm, grad_norms)
+            if not step_taken:
+                skipped_steps += 1
+                if rank == 0 and (skipped_steps <= 5 or skipped_steps % 50 == 0):
+                    print(
+                        f"Warning: non-finite gradients after mini-batch {batch_idx}, optimizer step skipped"
+                        f" ({skipped_steps} this epoch)"
+                    )
+            skip_streak = update_skip_streak(skip_streak, step_taken, epoch, batch_idx)
             if not has_data:
                 continue
 
@@ -560,6 +604,8 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
             if not (is_distributed and rank != 0):
                 pbar.set_postfix({"Loss": f"{batch_loss:.6f}"})
 
+        except TrainingDiverged:
+            raise
         except Exception as e:
             print(f"Error processing batch {batch_idx}: {e}")
             import traceback
@@ -576,6 +622,8 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
                 torch.cuda.empty_cache()
             continue
 
+    if rank == 0 and skipped_steps:
+        print(f"Warning: epoch {epoch}: {skipped_steps} optimizer steps skipped")
     # The replicas must be identical after synchronised updates; a difference means the gradients were not all-reduced
     if is_distributed:
         check_replicas(model, epoch, rank)
@@ -585,7 +633,8 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
     for param_name in param_errors:
         avg_param_errors[param_name] = param_errors[param_name] / max(num_batches, 1)
 
-    return total_loss / max(num_batches, 1), avg_param_errors
+    step_stats = {"skipped_steps": skipped_steps, "skip_streak": skip_streak, **grad_norm_stats(grad_norms, max_norm)}
+    return total_loss / max(num_batches, 1), avg_param_errors, step_stats
 
 
 def validate_epoch(model, val_loader, criterion, device, epoch, loss_weights, is_distributed=False, rank=0):
@@ -2126,6 +2175,13 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         else:
             print("Training from scratch")
 
+    # Under DDP the full-dataset train loader takes its workers' seeds from a generator per (seed, epoch, rank), as
+    # the per-epoch fractional loaders do (ddp_utils.train_loader_generator, #150). Its workers are persistent: they
+    # are seeded once, when the loader is first iterated, so the epoch is the one this launch starts at and a resumed
+    # run draws a fresh stream. Without DDP this is None, the default generator the loader already had.
+    train_loader.generator = train_loader_generator(seed, start_epoch, is_distributed)
+
+    skip_streak = 0  # consecutive skipped optimizer steps, carried across epochs (stops a diverged run, train_epoch)
     for epoch in range(start_epoch, num_epochs):
         # Set epoch for distributed sampler (important for proper shuffling)
         if is_distributed and hasattr(train_loader.sampler, "set_epoch"):
@@ -2178,9 +2234,19 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         )
 
         # Train
-        train_loss, train_param_err = train_epoch(
-            model, epoch_train_loader, optimizer, criterion, device, epoch, loss_weights, is_distributed, rank
+        train_loss, train_param_err, step_stats = train_epoch(
+            model,
+            epoch_train_loader,
+            optimizer,
+            criterion,
+            device,
+            epoch,
+            loss_weights,
+            is_distributed,
+            rank,
+            skip_streak=skip_streak,
         )
+        skip_streak = step_stats["skip_streak"]
         train_losses.append(train_loss)
         train_param_errors.append(train_param_err)
 
@@ -2205,6 +2271,8 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         if not is_distributed or rank == 0:
             print(f"\nEpoch {epoch}:")
             print(f"  Train Loss = {train_loss:.6f}, Val Loss = {val_loss:.6f}, LR = {current_lr:.2e}")
+            if step_stats["grad_norm_steps"]:
+                print(f"  {grad_norm_summary(step_stats)}")
             print("  Parameter Errors (Train / Val):")
 
             # Get all parameter names from both train and val
@@ -2308,6 +2376,30 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
 
     if not is_distributed or rank == 0:
         print("Training completed!")
+
+    # Save the final model (unless in test mode) - only on main process. Same content as the periodic checkpoints,
+    # after the last epoch; the CLAIX chain launcher takes this file as "run finished". Written before the test
+    # evaluation, so a job that ends during it has still finished its training. A run resumed at its last epoch
+    # trains no epoch here, so the last losses come from the history.
+    if (not is_distributed or rank == 0) and not is_test_mode:
+        final_model_path = os.path.join(output_config["checkpoint_dir"], "final_model.pth")
+        save_checkpoint(
+            num_epochs - 1,
+            model.module if is_distributed else model,
+            optimizer,
+            train_losses[-1] if train_losses else None,
+            val_losses[-1] if val_losses else None,
+            train_param_errors[-1] if train_param_errors else None,
+            val_param_errors[-1] if val_param_errors else None,
+            train_losses,
+            val_losses,
+            train_param_errors,
+            val_param_errors,
+            best_val_loss,
+            final_model_path,
+            checkpoint_config=checkpoint_config,
+        )
+        print(f"Final model saved: {final_model_path}")
 
     # Final evaluation on test set
     if not is_distributed or rank == 0:
