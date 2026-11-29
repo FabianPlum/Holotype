@@ -17,6 +17,8 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from smal_fitter.neuralSMIL import training_guards
+
 WORLD = 2
 TIMEOUT_S = 30  # a mismatched collective fails the test after this instead of hanging
 
@@ -154,8 +156,8 @@ def _epoch(trainer, bad=(), factors=None, n=10, skip_streak=0, rank=0):
 
 
 def test_a_diverged_run_stops_after_the_consecutive_skip_limit(trainer, monkeypatch):
-    assert trainer.MAX_CONSECUTIVE_SKIPPED_STEPS >= 20  # far above the isolated skips that healthy runs survive
-    monkeypatch.setattr(trainer, "MAX_CONSECUTIVE_SKIPPED_STEPS", 3)
+    assert training_guards.MAX_CONSECUTIVE_SKIPPED_STEPS >= 20  # far above the isolated skips healthy runs survive
+    monkeypatch.setattr(training_guards, "MAX_CONSECUTIVE_SKIPPED_STEPS", 3)
     # Every step skipped: every rank stops at the third mini-batch, through the per-batch error handling
     for rank in (0, 1):
         with pytest.raises(trainer.TrainingDiverged, match="3 optimizer steps in a row.*mini-batch 2"):
