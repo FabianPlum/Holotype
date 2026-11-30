@@ -2965,7 +2965,12 @@ class SMILImageRegressor(SMALFitter):
                 f"DEBUG - Renderer input shapes: verts={verts.shape}, canonical_joints={canonical_model_joints.shape}, faces={faces_batch.shape}"
             )
 
-        rendered_silhouettes, rendered_joints_raw = self.renderer(verts, canonical_model_joints, faces_batch)
+        # The silhouette is rasterised only when asked for: the joints are projected without it, and rasterising a
+        # batch at 512 x 512 takes several GiB (ran out of memory at batch 16 on a 24 GB GPU, which dropped the
+        # batch's keypoint losses; the multi-view regressor already renders joints only)
+        rendered_silhouettes, rendered_joints_raw = self.renderer(
+            verts, canonical_model_joints, faces_batch, joints_only=not compute_silhouette
+        )
 
         # Process rendered joints if requested
         rendered_joints = None
