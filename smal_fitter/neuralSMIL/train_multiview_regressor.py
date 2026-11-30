@@ -2241,6 +2241,7 @@ def save_checkpoint(model, optimizer, scheduler, epoch, config, metrics, filepat
         # or None. A limits-trained checkpoint deployed against a model file
         # without (or with different) limits is otherwise undetectable.
         "joint_limits": smal_model_config.dd.get("joint_limits", None),
+        "joint_limit_frames": smal_model_config.dd.get("joint_limit_frames", None),
     }
     torch.save(checkpoint, filepath)
     print(f"Checkpoint saved: {filepath}")

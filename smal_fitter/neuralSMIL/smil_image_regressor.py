@@ -19,6 +19,7 @@ from scipy.spatial.transform import Rotation
 # Import from parent modules
 
 from smal_fitter.fitter import SMALFitter
+from smal_fitter.priors.joint_limits_prior import to_limit_frame
 import config
 from smal_fitter.neuralSMIL.training_config import TrainingConfig
 from smal_fitter.neuralSMIL.backbone_factory import BackboneFactory
@@ -1437,6 +1438,8 @@ class SMILImageRegressor(SMALFitter):
             joint_rot_aa = rotation_6d_to_axis_angle(joint_rot_pred)  # (N, N_POSE, 3)
         else:
             joint_rot_aa = joint_rot_pred
+        # Per-joint limit frames ('joint_limit_frames', built by SMALFitter): bounds on F^T theta
+        joint_rot_aa = to_limit_frame(joint_rot_aa, getattr(self, "limit_frames", None))
 
         zeros = torch.zeros_like(joint_rot_aa)
         return torch.mean(torch.maximum(joint_rot_aa - max_lim, zeros) + torch.maximum(min_lim - joint_rot_aa, zeros))

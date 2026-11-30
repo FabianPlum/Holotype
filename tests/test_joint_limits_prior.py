@@ -345,3 +345,92 @@ def test_neural_penalty_off_by_default():
     for mod in (smil_image_regressor, multiview_smil_regressor):
         src = inspect.getsource(mod)
         assert '"joint_limit_regularization": 0.0' in src, f"{mod.__name__} does not default the weight to 0.0"
+
+
+# ---------------------------------------------------------------------------
+# Per-joint limit frames ('joint_limit_frames'): the box bounds F^T theta
+# ---------------------------------------------------------------------------
+
+
+def _with_dd(**keys):
+    """Context: temporarily set keys on config.dd (None removes the key)."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def ctx():
+        saved = {k: (k in config.dd, config.dd.get(k)) for k in keys}
+        try:
+            for k, v in keys.items():
+                if v is None:
+                    config.dd.pop(k, None)
+                else:
+                    config.dd[k] = v
+            yield
+        finally:
+            for k, (had, prev) in saved.items():
+                if had:
+                    config.dd[k] = prev
+                else:
+                    config.dd.pop(k, None)
+
+    return ctx()
+
+
+def test_limit_frames_validation():
+    from smal_fitter.priors.joint_limits_prior import _limit_frames_from_dd
+
+    J = config.N_POSE + 1
+    wide = np.tile(np.array([[-np.pi, np.pi]]), (J, 3, 1))
+    eye = np.repeat(np.eye(3)[None], J, axis=0)
+    with _with_dd(joint_limits=wide, joint_limit_frames=None):
+        assert LimitPrior().frames is None  # no key: model-frame limits
+    with _with_dd(joint_limits=None, joint_limit_frames=eye):
+        assert _limit_frames_from_dd(config.dd) is None  # frames without limits mean nothing
+    with _with_dd(joint_limits=wide, joint_limit_frames=eye):
+        assert LimitPrior().frames.shape == (J, 3, 3)
+    bad = eye.copy()
+    bad[1] = np.diag([1.0, 1.0, -1.0])  # a reflection, not a rotation
+    for frames in (eye[:-1], bad):
+        with _with_dd(joint_limits=wide, joint_limit_frames=frames), pytest.raises(ValueError):
+            LimitPrior()
+
+
+def test_limit_frames_put_the_box_on_the_frame_components():
+    """The REAL regressor penalty: a box that is wide only along the frame's x axis accepts a rotation about that
+    axis and rejects the same rotation read on the model axes (no frames)."""
+    import types
+
+    from scipy.spatial.transform import Rotation
+
+    from smal_fitter.neuralSMIL.smil_image_regressor import SMILImageRegressor
+
+    n = config.N_POSE
+    lo = torch.full((n, 3), -0.1)
+    hi = torch.full((n, 3), 0.1)
+    lo[:, 0], hi[:, 0] = -1.0, 1.0  # wide along frame x only
+    F = torch.tensor(Rotation.from_rotvec([0.3, -0.5, 0.7]).as_matrix(), dtype=torch.float32)
+    frames = F.expand(n, 3, 3).clone()
+    jr = torch.zeros(2, n, 3)
+    jr[:, 4] = 0.8 * F[:, 0]  # 0.8 rad about the frame's x axis, in model coordinates
+
+    framed = types.SimpleNamespace(
+        rotation_representation="axis_angle", _joint_limit_bounds=(lo, hi), limit_frames=frames
+    )
+    plain = types.SimpleNamespace(rotation_representation="axis_angle", _joint_limit_bounds=(lo, hi))
+    assert float(SMILImageRegressor._joint_limit_penalty(framed, jr)) < 1e-7
+    assert float(SMILImageRegressor._joint_limit_penalty(plain, jr)) > 0.0
+    jr[:, 4] = 0.5 * F[:, 2]  # 0.5 rad about the frame's z axis: outside the narrow +-0.1 there
+    expected = (0.5 - 0.1) / (3 * n)
+    assert np.isclose(float(SMILImageRegressor._joint_limit_penalty(framed, jr)), expected, atol=1e-6)
+
+
+def test_fitter3d_limit_frames_drop_the_root_and_defer_errors():
+    from fitter_3d.trainer import _limit_frames_tensor_from_dd
+
+    J = config.N_POSE + 1
+    dd = {"J_names": [f"j{i}" for i in range(J)], "joint_limits": np.zeros((J, 3, 2))}
+    assert _limit_frames_tensor_from_dd(dd, "cpu") == (None, None)
+    frames, err = _limit_frames_tensor_from_dd({**dd, "joint_limit_frames": np.repeat(np.eye(3)[None], J, 0)}, "cpu")
+    assert err is None and tuple(frames.shape) == (J - 1, 3, 3)
+    frames, err = _limit_frames_tensor_from_dd({**dd, "joint_limit_frames": np.zeros((J, 3, 3))}, "cpu")
+    assert frames is None and isinstance(err, ValueError)

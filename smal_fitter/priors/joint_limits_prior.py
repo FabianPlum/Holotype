@@ -11,9 +11,16 @@ directly); exactly +/-pi means "free". Nothing is clamped incorrectly at the
 +/-pi boundary itself — the hinge is exactly 0 there.
 See docs/joint_limits_user_guide.md (section 2 caveat) for the author-facing
 explanation.
+
+Limit frames: an optional ``joint_limit_frames`` key (J, 3, 3) puts each joint's
+box on the components ``F_j^T theta_j`` of its rotation in a frame of its own
+instead of the model axes, so a box can follow a joint's hinge axis. Absent, the
+bounds are model-frame bounds as before.
 """
 
 import numpy as np
+import torch
+
 import config
 
 
@@ -62,6 +69,45 @@ def _ranges_from_joint_limits(dd, default_range=np.pi):
     return ranges
 
 
+def _limit_frames_from_dd(dd, atol=1e-4):
+    """Per-joint limit frames from the model .pkl's optional ``joint_limit_frames`` key, or None.
+
+    Shape ``(J, 3, 3)`` in ``J_names`` order: one rotation matrix per joint whose columns are
+    the frame's x/y/z axes in model coordinates (a Blender bone frame: local Y along the bone,
+    X and Z set by its roll). With frames, ``joint_limits[j]`` bounds the frame components
+    ``F_j^T theta_j`` of joint j's axis-angle rotation instead of its model-frame components.
+    This is exact: a rotation by theta in model coordinates is the rotation by F^T theta in
+    the frame. Without a ``joint_limits`` key the frames mean nothing and are ignored.
+
+    Raises:
+        ValueError: wrong shape, non-finite values, or a frame that is not a rotation.
+    """
+    frames = dd.get("joint_limit_frames", None)
+    if frames is None or dd.get("joint_limits", None) is None:
+        return None
+    F = np.asarray(frames, dtype=np.float64)
+    expected = (len(dd["J_names"]), 3, 3)
+    if F.shape != expected:
+        raise ValueError(f"'joint_limit_frames' has shape {F.shape}, expected {expected} (one rotation per joint).")
+    if not np.isfinite(F).all():
+        raise ValueError("'joint_limit_frames' contains non-finite values.")
+    gram = np.einsum("jki,jkl->jil", F, F)
+    if not (np.allclose(gram, np.eye(3), atol=atol) and np.all(np.linalg.det(F) > 0)):
+        raise ValueError("'joint_limit_frames' holds a matrix that is not a rotation (orthonormal, det +1).")
+    return F
+
+
+def to_limit_frame(rot, frames):
+    """Axis-angle rotations ``(..., N, 3)`` -> limit-frame components ``F_j^T theta_j``.
+
+    ``frames`` is an ``(N, 3, 3)`` tensor matching the joint axis of ``rot``, or None for
+    model-frame limits (returns ``rot`` unchanged).
+    """
+    if frames is None:
+        return rot
+    return torch.einsum("...jk,jkl->...jl", rot, frames)
+
+
 class LimitPrior(object):
     def __init__(self):
         # Ranges are built here from the current config.dd, never at import time: a
@@ -70,6 +116,8 @@ class LimitPrior(object):
         # user-defined 'joint_limits' from the model .pkl when present, otherwise
         # falls back to a wide-open range (see helper).
         ranges = _ranges_from_joint_limits(config.dd)
+        # (J, 3, 3) or None; root row included, like ranges
+        self.frames = _limit_frames_from_dd(config.dd)
 
         self.parts = {}
         for j, joint in enumerate(config.dd["J_names"]):
