@@ -23,7 +23,7 @@ concurrency:
 jobs:
   pytest:
     name: pytest (CPU, torch 2.3.1)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # torch 2.3.1 libtorch_cpu needs an executable stack; the ubuntu-26.04 glibc refuses it
     timeout-minutes: 20
     env:
       PYTHONUNBUFFERED: "1"
