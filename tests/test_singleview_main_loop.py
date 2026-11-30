@@ -3,9 +3,11 @@
 A finished run writes final_model.pth, which the CLAIX chain takes as "run finished" (hpc_files/claix/train.sbatch).
 A run stopped by TrainingDiverged must not write it: the chain would take the diverged run as done.
 The optimizer groups carry the model's group names, and only the backbone group trains at the backbone multiplier.
+Optimizer steps are clipped at the config's optimizer.gradient_clip_norm.
 """
 
 import copy
+import json
 import random
 from types import SimpleNamespace
 
@@ -15,6 +17,7 @@ import torch
 import torch.nn as nn
 
 import smal_fitter.neuralSMIL.train_smil_regressor as trainer
+from smal_fitter.neuralSMIL.configs import load_config
 from smal_fitter.neuralSMIL.smil_image_regressor import SMILImageRegressor
 from smal_fitter.neuralSMIL.training_config import TrainingConfig
 from smal_fitter.neuralSMIL.training_guards import MAX_CONSECUTIVE_SKIPPED_STEPS, TrainingDiverged
@@ -177,3 +180,16 @@ def test_only_the_backbone_group_trains_at_the_backbone_multiplier(run, capsys, 
     assert groups(checkpoints / "checkpoint_epoch_0.pth") == [("backbone", lr), ("transformer_head", lr)]
     # The MLP head's groups are head groups too
     assert trainer._group_learning_rate("fc1", lr, 0.1, scale_backbone=True) == lr
+
+
+def test_steps_are_clipped_at_the_configs_gradient_clip_norm(run, capsys, tmp_path):
+    # optimizer.gradient_clip_norm of a JSON config reaches main() in the legacy dict's training_params
+    (tmp_path / "config.json").write_text(json.dumps({"mode": "singleview", "optimizer": {"gradient_clip_norm": 0.25}}))
+    assert load_config(str(tmp_path / "config.json")).to_legacy_dict()["training_params"]["gradient_clip_norm"] == 0.25
+    # Without a JSON config the legacy TrainingConfig sets it, to the JSON configs' default
+    default = load_config(expected_mode="singleview").optimizer.gradient_clip_norm
+    assert TrainingConfig.TRAINING_PARAMS["gradient_clip_norm"] == default == 1.0
+    # main() clips at the configured value, whatever the head type: every step, or none
+    for clip_norm, clipped in ((1e-9, 6), (1e9, 0)):
+        run(num_epochs=1, training_params={"gradient_clip_norm": clip_norm})
+        assert f"; {clipped} of 6 steps clipped" in capsys.readouterr().out

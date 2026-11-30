@@ -528,6 +528,7 @@ def train_epoch(
     is_distributed=False,
     rank=0,
     skip_streak=0,
+    clip_norm=1.0,
 ):
     """
     Train the model for one epoch using batch processing.
@@ -544,6 +545,8 @@ def train_epoch(
         rank: Process rank
         skip_streak: Consecutive skipped optimizer steps at the end of the previous epoch (see
             training_guards.update_skip_streak)
+        clip_norm: Gradient norm that every optimizer step is clipped to (0 = no clipping); main() passes the
+            config's optimizer.gradient_clip_norm
 
     Returns:
         Tuple of (average training loss, average parameter errors, step statistics). The step statistics hold the
@@ -566,11 +569,7 @@ def train_epoch(
     else:
         pbar = tqdm(train_loader, desc=f"Epoch {epoch}")
 
-    base_model = model.module if is_distributed else model
     param_device = next(model.parameters()).device
-    # Gradient clipping to prevent instability
-    # Use very aggressive clipping for transformer decoder to prevent gradient explosion
-    max_norm = 0.1 if base_model.head_type == "transformer_decoder" else 1.0
     for batch_idx, (x_data_batch, y_data_batch) in enumerate(pbar):
         try:
             # Zero gradients at the start of each batch
@@ -588,7 +587,7 @@ def train_epoch(
 
             # Clip and update parameters, unless the gradients are not finite: one such step would turn every weight
             # into NaN. Under DDP the gradients are all-reduced, so every rank takes the same branch.
-            step_taken = step_if_finite(model, optimizer, max_norm, grad_norms)
+            step_taken = step_if_finite(model, optimizer, clip_norm, grad_norms)
             if not step_taken:
                 skipped_steps += 1
                 if rank == 0 and (skipped_steps <= 5 or skipped_steps % 50 == 0):
@@ -644,7 +643,7 @@ def train_epoch(
     for param_name in param_errors:
         avg_param_errors[param_name] = param_errors[param_name] / max(num_batches, 1)
 
-    step_stats = {"skipped_steps": skipped_steps, "skip_streak": skip_streak, **grad_norm_stats(grad_norms, max_norm)}
+    step_stats = {"skipped_steps": skipped_steps, "skip_streak": skip_streak, **grad_norm_stats(grad_norms, clip_norm)}
     return total_loss / max(num_batches, 1), avg_param_errors, step_stats
 
 
@@ -2068,6 +2067,9 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
     # Use the learning rate from curriculum (base learning rate for epoch 0)
     initial_lr = TrainingConfig.get_learning_rate_for_epoch(0)
     weight_decay = training_params.get("weight_decay", 1e-4)
+    # Gradient norm that every optimizer step is clipped to (0 = no clipping): the JSON config's
+    # optimizer.gradient_clip_norm, or the legacy TrainingConfig's value without a JSON config
+    clip_norm = float(training_params["gradient_clip_norm"])
 
     # One optimizer group per parameter group of the model (the backbone if it is not frozen, then the head's),
     # under the model's group names. Every group starts at the curriculum's first learning rate; the epoch loop sets
@@ -2094,6 +2096,7 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         print("  Type: AdamW")
         print(f"  Initial learning rate: {initial_lr}")
         print(f"  Weight decay: {weight_decay}")
+        print(f"  Gradient clip norm: {clip_norm}")
         print(f"  Number of parameter groups: {len(optimizer.param_groups)}")
         for i, group in enumerate(optimizer.param_groups):
             num_params = len(group["params"])
@@ -2216,6 +2219,7 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
             is_distributed,
             rank,
             skip_streak=skip_streak,
+            clip_norm=clip_norm,
         )
         skip_streak = step_stats["skip_streak"]
         train_losses.append(train_loss)

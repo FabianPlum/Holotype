@@ -150,8 +150,6 @@ class _FakeRegressor(nn.Module):
     (factor factors[i], default 1), so the step's gradient norm is |factor|. The loss is NaN on the mini-batches in
     `bad`, so their gradients are NaN and step_if_finite skips the step."""
 
-    head_type = "mlp"  # read by the single-view train_epoch: it clips at 1.0
-
     def __init__(self, bad=(), factors=None):
         super().__init__()
         self.w = nn.Parameter(torch.ones(1))
@@ -182,7 +180,7 @@ def _epoch(trainer, bad=(), factors=None, n=10, skip_streak=0, rank=0, ddp=False
         config = {"gradient_clip_norm": 1.0, "gradient_accumulation_steps": 1, "loss_weights": {}}
         metrics = trainer.train_epoch(model, loader, optimizer, "cpu", 0, config, **common)
     else:
-        _, _, metrics = trainer.train_epoch(model, loader, optimizer, None, "cpu", 0, {}, **common)
+        _, _, metrics = trainer.train_epoch(model, loader, optimizer, None, "cpu", 0, {}, clip_norm=1.0, **common)
     return metrics, optimizer
 
 

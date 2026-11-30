@@ -22,8 +22,6 @@ WORLD = 2
 
 
 class _Net(nn.Module):
-    head_type = "mlp"  # read by the single-view train_epoch
-
     def __init__(self):
         super().__init__()
         torch.manual_seed(0)
