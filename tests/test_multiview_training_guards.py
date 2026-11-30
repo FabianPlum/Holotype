@@ -6,12 +6,13 @@ the gradients are all-reduced before the step, so one rank's NaN reaches every r
 (e.g. all of its validation batches were non-finite), instead of pairing mismatched collectives and hanging.
 
 The step guards live in training_guards.py and the single-view trainer (train_smil_regressor.py) uses them too: the
-train_epoch tests at the end run on both trainers.
+train_epoch tests at the end run on both trainers, and so does the test of their atomic checkpoint writes.
 """
 
 import importlib
 import os
 import socket
+import zipfile
 from datetime import timedelta
 
 import pytest
@@ -211,3 +212,37 @@ def test_the_epoch_reports_its_pre_clip_gradient_norms(trainer):
     assert metrics["grad_norm_mean"] == pytest.approx((0.5 + 2.0 + 3.0 + 1.0) / 4)
     assert metrics["grad_norm_max"] == pytest.approx(3.0)
     assert metrics["clipped_steps"] == 2  # 2 and 3; a norm of exactly 1.0 is not clipped
+
+
+@both_trainers
+def test_a_save_cut_short_leaves_no_truncated_checkpoint(trainer, tmp_path, monkeypatch):
+    """Both trainers write final_model.pth, best_model.pth and the periodic checkpoints through save_checkpoint."""
+    model = nn.Linear(1, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    path = str(tmp_path / "final_model.pth")  # its existence tells the CLAIX chain that the run has finished
+
+    def save(epoch):
+        if trainer.__name__.endswith("train_multiview_regressor"):
+            trainer.save_checkpoint(model, optimizer, None, epoch, {}, {}, path)
+        else:
+            trainer.save_checkpoint(epoch, model, optimizer, 0.0, 0.0, {}, {}, [], [], [], [], 0.0, path)
+
+    def cut_short(obj, f):  # e.g. a full disk: part of the file is written, then the save fails
+        with open(f, "wb") as out:
+            out.write(b"PK\x03\x04 partial")
+        raise OSError("No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "save", cut_short)
+        with pytest.raises(OSError):
+            save(epoch=3)
+    assert os.listdir(tmp_path) == []  # no file under the final name, and no partial file left behind
+    save(epoch=3)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "save", cut_short)
+        with pytest.raises(OSError):
+            save(epoch=4)
+    assert os.listdir(tmp_path) == ["final_model.pth"] and torch.load(path)["epoch"] == 3  # the previous file, whole
+    save(epoch=4)
+    assert os.listdir(tmp_path) == ["final_model.pth"] and torch.load(path)["epoch"] == 4
+    assert zipfile.ZipFile(path).namelist()[0].startswith("final_model/")  # the archive a direct torch.save wrote

@@ -81,6 +81,7 @@ from smal_fitter.neuralSMIL.training_guards import (
     TrainingDiverged,
     grad_norm_stats,
     grad_norm_summary,
+    save_atomically,
     step_if_finite,
     update_skip_streak,
 )
@@ -1494,7 +1495,7 @@ def save_checkpoint(
     }
     if checkpoint_config is not None:
         state["config"] = checkpoint_config
-    torch.save(state, checkpoint_path)
+    save_atomically(state, checkpoint_path)  # a save cut short leaves the previous file, never a truncated one
 
 
 def main(dataset_name=None, checkpoint_path=None, config_override=None):

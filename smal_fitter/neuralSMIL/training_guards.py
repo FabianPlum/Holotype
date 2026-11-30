@@ -1,10 +1,13 @@
-"""Optimizer-step guards shared by the single-view and the multi-view trainer.
+"""Guards shared by the single-view and the multi-view trainer.
 
 ``step_if_finite`` drops an optimizer step whose gradients are not finite instead of writing NaN into every weight.
 ``update_skip_streak`` counts such steps in a row and raises ``TrainingDiverged`` once a run has clearly diverged.
 ``grad_norm_stats`` and ``grad_norm_summary`` report the pre-clip gradient norms of the steps taken in an epoch.
+``save_atomically`` writes a checkpoint so that a save cut short never leaves a truncated file under its name.
 """
 
+import contextlib
+import os
 from typing import Optional
 
 import torch
@@ -80,3 +83,29 @@ def grad_norm_summary(stats: dict) -> str:
         f"Grad norm (pre-clip): mean {stats['grad_norm_mean']:.3g}, max {stats['grad_norm_max']:.3g};"
         f" {stats['clipped_steps']} of {stats['grad_norm_steps']} steps clipped"
     )
+
+
+def save_atomically(obj, path) -> None:
+    """torch.save(obj, path) through a temporary file in the same directory that is renamed into place.
+
+    torch.save writes in place, so a save cut short (the job's wall-clock limit, a full disk, an error) left a
+    truncated file under the final name. A truncated final_model.pth tells the CLAIX chain that the run has finished,
+    and a truncated best_model.pth has replaced the good one. Here path holds either the complete new file or what
+    was there before. The data is flushed to disk before the rename, so that this also holds when the node fails.
+
+    The temporary file is path with its extension replaced by .tmp (final_model.pth -> final_model.tmp): torch.save
+    names the folder inside the archive after the file's stem, so the file is byte for byte what a direct save
+    wrote. A save that is killed leaves the .tmp file behind, which the next save of path replaces.
+    """
+    path = os.fspath(path)
+    stem, extension = os.path.splitext(path)
+    tmp = f"{stem}.tmp" if extension != ".tmp" else f"{path}.tmp"
+    try:
+        torch.save(obj, tmp)
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise

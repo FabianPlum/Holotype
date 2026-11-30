@@ -95,6 +95,7 @@ from smal_fitter.neuralSMIL.training_guards import (
     TrainingDiverged,
     grad_norm_stats,
     grad_norm_summary,
+    save_atomically,
     step_if_finite as _step_if_finite,
     update_skip_streak as _update_skip_streak,
 )
@@ -2184,7 +2185,7 @@ def save_checkpoint(model, optimizer, scheduler, epoch, config, metrics, filepat
         # without (or with different) limits is otherwise undetectable.
         "joint_limits": smal_model_config.dd.get("joint_limits", None),
     }
-    torch.save(checkpoint, filepath)
+    save_atomically(checkpoint, filepath)  # a save cut short leaves the previous file, never a truncated one
     print(f"Checkpoint saved: {filepath}")
 
 
