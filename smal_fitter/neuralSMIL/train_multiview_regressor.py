@@ -83,7 +83,22 @@ from smal_fitter.neuralSMIL.data_splits import (
     tag_output_dir,
     warn_init_split,
 )
-from smal_fitter.neuralSMIL.ddp_utils import any_rank, check_replicas, ddp_forward, reaches_parameters, zero_loss
+from smal_fitter.neuralSMIL.ddp_utils import (
+    any_rank,
+    check_replicas,
+    ddp_forward,
+    reaches_parameters,
+    train_loader_generator as _train_loader_generator,
+    zero_loss,
+)
+from smal_fitter.neuralSMIL.training_guards import (
+    TrainingDiverged,
+    grad_norm_stats,
+    grad_norm_summary,
+    save_atomically,
+    step_if_finite as _step_if_finite,
+    update_skip_streak as _update_skip_streak,
+)
 from smal_fitter.fitter import SMALFitter
 import config
 from smal_fitter.neuralSMIL.training_config import TrainingConfig
@@ -302,23 +317,6 @@ def _check_fraction_by_session(train_set, by_session):
         raise ValueError("dataset.train_sub_sampling_by_session: " + "; ".join(bad))
 
 
-def _train_loader_generator(config: dict, epoch: int, is_distributed: bool) -> Optional[torch.Generator]:
-    """The generator a train loader's workers take their seeds from: per (seed, epoch, rank) under DDP, else None.
-
-    Each DataLoader iterator draws a base seed from its generator (the default torch generator when it is None) and
-    seeds every worker's torch, numpy and random from it. set_random_seeds seeds the default generator alike on every
-    rank, so without this, worker w of every rank drew the same augmentation and view-subset stream (#150). The
-    sampler and the per-epoch subsets keep their own seeds, which all ranks share. Runs without DDP keep None and draw
-    what they drew before; any torchrun launch counts as DDP, even with one process. With num_workers=0 the dataset
-    draws from the main process's RNGs, which this leaves shared across ranks.
-    """
-    if not is_distributed:
-        return None
-    rank = torch.distributed.get_rank()
-    state = np.random.SeedSequence([config["seed"], epoch, rank]).generate_state(1, np.uint64)[0]
-    return torch.Generator().manual_seed(int(state) & (2**63 - 1))
-
-
 def create_fractional_train_loader(train_set, epoch: int, config: dict, is_distributed: bool, collate_fn) -> DataLoader:
     """
     Create a DataLoader that samples a fraction of the training dataset.
@@ -327,7 +325,7 @@ def create_fractional_train_loader(train_set, epoch: int, config: dict, is_distr
     a random subset of training examples at each epoch. The sampling is deterministic
     based on (config['seed'] + epoch), ensuring all DDP processes use the same subset.
     Under DDP the workers' own random draws (augmentation, view subsets) are seeded
-    per rank as well, see _train_loader_generator.
+    per rank as well, see ddp_utils.train_loader_generator.
 
     Args:
         train_set: The full training dataset (or Subset)
@@ -344,7 +342,7 @@ def create_fractional_train_loader(train_set, epoch: int, config: dict, is_distr
     Returns:
         DataLoader configured with the fractional subset for this epoch
     """
-    generator = _train_loader_generator(config, epoch, is_distributed)
+    generator = _train_loader_generator(config["seed"], epoch, is_distributed)
     train_sub_sampling = config.get("train_sub_sampling", 1.0)
     by_session = config.get("train_sub_sampling_by_session") or {}
 
@@ -666,59 +664,6 @@ class MultiViewTrainingConfig:
         return TrainingConfig.get_learning_rate_for_epoch(epoch)
 
 
-def _step_if_finite(model, optimizer, clip_norm: float, grad_norms: Optional[list] = None) -> bool:
-    """Clip and take the optimizer step only if the gradients are finite; otherwise drop them.
-
-    One non-finite gradient would otherwise turn every weight into NaN (clip_grad_norm_ rescales by the NaN norm).
-    Under DDP the gradients are already all-reduced here (every mini-batch syncs, see train_epoch), so every rank
-    sees the same norm and takes the same branch. Returns True when the step was taken. A finite pre-clip gradient
-    norm is appended to grad_norms when given.
-    """
-    params = [p for p in model.parameters() if p.grad is not None]
-    if not params:
-        return False
-    if clip_norm and clip_norm > 0:
-        norm = torch.nn.utils.clip_grad_norm_(params, clip_norm)
-    else:
-        norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(p.grad.detach()) for p in params]))
-    if torch.isfinite(norm):
-        if grad_norms is not None:
-            grad_norms.append(norm.item())
-        optimizer.step()
-        return True
-    optimizer.zero_grad(set_to_none=True)
-    return False
-
-
-# Optimizer steps in a row that may be skipped for non-finite gradients before the run stops. Once a run has diverged,
-# every forward pass overflows: the weights stop changing, and the run only burns GPU time and writes checkpoints of
-# the frozen weights. Run 5444996 skipped every step for 10 epochs on 16 GPUs; healthy runs have not skipped a step.
-MAX_CONSECUTIVE_SKIPPED_STEPS = 20
-
-
-class TrainingDiverged(RuntimeError):
-    """Every one of the last MAX_CONSECUTIVE_SKIPPED_STEPS optimizer steps was skipped for non-finite gradients."""
-
-
-def _update_skip_streak(streak: int, step_taken: bool, epoch: int, batch_idx: int) -> int:
-    """The number of consecutive skipped optimizer steps after this step (0 once a step is taken; the caller carries
-    it across epochs). Raises TrainingDiverged when it reaches MAX_CONSECUTIVE_SKIPPED_STEPS. Under DDP every rank
-    takes the same branch of _step_if_finite, so every rank raises at the same step. Mixed precision is not covered
-    (GradScaler skips such steps itself); the CLAIX configs train in fp32."""
-    if step_taken:
-        return 0
-    streak += 1
-    if streak >= MAX_CONSECUTIVE_SKIPPED_STEPS:
-        raise TrainingDiverged(
-            f"Training diverged: {streak} optimizer steps in a row were skipped because the gradients were not finite"
-            f" (epoch {epoch}, mini-batch {batch_idx}). Stopping instead of training on frozen weights. Restart from a"
-            " checkpoint_epoch_*.pth written before the divergence, usually with a lower learning rate. Checkpoints"
-            " written since the skipping began hold the frozen weights, and so may best_model.pth if the run was"
-            " resumed since then."
-        )
-    return streak
-
-
 def _add_components(sums: dict, counts: dict, components: dict) -> None:
     """Add one batch's loss components (tensors or floats) to running sums and per-key batch counts. Some terms
     are absent from some batches (e.g. keypoint_3d when no sample has 3D labels), so each key is averaged over its
@@ -801,11 +746,12 @@ def train_epoch(
         scaler: GradScaler for mixed precision (optional)
         is_distributed: Whether using DDP
         rank: Process rank
-        skip_streak: Consecutive skipped optimizer steps at the end of the previous epoch (see _update_skip_streak)
+        skip_streak: Consecutive skipped optimizer steps at the end of the previous epoch (see
+            training_guards.update_skip_streak)
 
     Returns:
         Dictionary with training metrics, including the skip_streak to pass to the next epoch. Raises TrainingDiverged
-        when MAX_CONSECUTIVE_SKIPPED_STEPS optimizer steps in a row were skipped.
+        when training_guards.MAX_CONSECUTIVE_SKIPPED_STEPS optimizer steps in a row were skipped.
     """
     model.train()
 
@@ -957,10 +903,7 @@ def train_epoch(
         "skipped_steps": skipped_steps,
         "skip_streak": skip_streak,
         # Pre-clip gradient norms of the steps taken: spikes before a divergence show up here first
-        "grad_norm_steps": len(grad_norms),
-        "grad_norm_mean": sum(grad_norms) / len(grad_norms) if grad_norms else float("nan"),
-        "grad_norm_max": max(grad_norms, default=float("nan")),
-        "clipped_steps": sum(n > clip_norm for n in grad_norms) if clip_norm and clip_norm > 0 else 0,
+        **grad_norm_stats(grad_norms, clip_norm),
         "replica_divergence": divergence,
     }
 
@@ -2242,7 +2185,7 @@ def save_checkpoint(model, optimizer, scheduler, epoch, config, metrics, filepat
         # without (or with different) limits is otherwise undetectable.
         "joint_limits": smal_model_config.dd.get("joint_limits", None),
     }
-    torch.save(checkpoint, filepath)
+    save_atomically(checkpoint, filepath)  # a save cut short leaves the previous file, never a truncated one
     print(f"Checkpoint saved: {filepath}")
 
 
@@ -3054,11 +2997,7 @@ def main(config: dict):
                 print(f"\nEpoch {epoch} Summary:")
                 print(f"  Train Loss: {train_metrics['avg_loss']:.4f}")
                 if train_metrics["grad_norm_steps"]:
-                    print(
-                        f"  Grad norm (pre-clip): mean {train_metrics['grad_norm_mean']:.3g},"
-                        f" max {train_metrics['grad_norm_max']:.3g};"
-                        f" {train_metrics['clipped_steps']} of {train_metrics['grad_norm_steps']} steps clipped"
-                    )
+                    print(f"  {grad_norm_summary(train_metrics)}")
                 print(f"  Val Loss: {val_metrics['avg_loss']:.4f}")
                 _print_component_metrics(
                     train_components=train_metrics.get("loss_components", {}),
@@ -3170,7 +3109,7 @@ def main(config: dict):
             model,
             optimizer,
             scheduler,
-            config["num_epochs"] - 1,
+            max(config["num_epochs"], start_epoch) - 1,
             config,
             {"training_history": training_history},
             os.path.join(config["checkpoint_dir"], "final_model.pth"),

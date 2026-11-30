@@ -140,6 +140,7 @@ class TrainingConfig:
         "num_epochs": 1000,
         "learning_rate": 1.25e-6,  # AniMer-style very conservative learning rate
         "weight_decay": 1e-4,  # Add weight decay for AdamW
+        "gradient_clip_norm": 1.0,  # Max gradient norm per optimizer step (0 = no clipping), as OptimizerConfig's
         "seed": 1234,
         "rotation_representation": "6d",  # '6d' or 'axis_angle'
         "resume_checkpoint": None,  # Path to checkpoint file to resume training from (None for training from scratch)

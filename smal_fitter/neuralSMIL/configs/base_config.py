@@ -704,6 +704,7 @@ class BaseTrainingConfig:
                 "num_epochs": self.training.num_epochs,
                 "learning_rate": self.optimizer.learning_rate,
                 "weight_decay": self.optimizer.weight_decay,
+                "gradient_clip_norm": self.optimizer.gradient_clip_norm,
                 "seed": self.training.seed,
                 "rotation_representation": self.training.rotation_representation,
                 "resume_checkpoint": self.training.resume_checkpoint,
