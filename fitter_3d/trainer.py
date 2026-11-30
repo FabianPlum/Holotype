@@ -481,8 +481,8 @@ class Stage:
         if self.consider_loss("limit"):
             if self.smal_3d_fitter._joint_limits_error is not None:
                 raise ValueError(
-                    "Limit loss is enabled (w_limit > 0) but the model's 'joint_limits' "
-                    f"is invalid: {self.smal_3d_fitter._joint_limits_error}"
+                    "Limit loss is enabled (w_limit > 0) but the model's joint limits "
+                    f"are invalid: {self.smal_3d_fitter._joint_limits_error}"
                 )
             joint_rot = to_limit_frame(self.smal_3d_fitter.joint_rot, self.smal_3d_fitter.limit_frames)
             max_limits = self.smal_3d_fitter.max_limits

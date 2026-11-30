@@ -125,7 +125,7 @@ class SMALFitter(nn.Module):
             # and fall back to wide-open ranges meanwhile.
             self._joint_limits_error = e
             print(
-                f"WARNING: invalid 'joint_limits' in the model file: {e} "
+                f"WARNING: invalid joint limits in the model file: {e} "
                 "Using wide-open ranges; the limit loss (w_limit > 0) will raise."
             )
             _dd_orig = config.dd
@@ -236,8 +236,8 @@ class SMALFitter(nn.Module):
         if w_limit > 0:
             if self._joint_limits_error is not None:
                 raise ValueError(
-                    "Limit loss is enabled (w_limit > 0) but the model's 'joint_limits' "
-                    f"is invalid: {self._joint_limits_error}"
+                    "Limit loss is enabled (w_limit > 0) but the model's joint limits "
+                    f"are invalid: {self._joint_limits_error}"
                 )
             joint_rot = to_limit_frame(batch_params["joint_rotations"], self.limit_frames)
             zeros = torch.zeros_like(joint_rot)

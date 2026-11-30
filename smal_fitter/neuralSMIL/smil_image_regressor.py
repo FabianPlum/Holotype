@@ -240,7 +240,9 @@ class SMILImageRegressor(SMALFitter):
             RuntimeError: if the penalty cannot do anything useful — a model
                 ``.pkl`` without an authored ``'joint_limits'`` key (the
                 wide-open fallback would make the penalty a silent no-op despite
-                a positive weight), missing parent bound tensors, or an authored
+                a positive weight), a malformed ``'joint_limits'`` or
+                ``'joint_limit_frames'`` (SMALFitter then fell back to wide-open
+                ranges), missing parent bound tensors, or an authored
                 limit set that is wide open on every joint/axis while the model
                 predicts 6D rotations (see :meth:`_check_bounds_can_bite`).
         """
@@ -252,6 +254,13 @@ class SMILImageRegressor(SMALFitter):
                 "Blender and re-export (see docs/joint_limits_user_guide.md), or "
                 "set the weight to 0."
             )
+        deferred = getattr(self, "_joint_limits_error", None)  # set by SMALFitter, which fell back to wide open
+        if deferred is not None:
+            raise RuntimeError(
+                "joint_limit_regularization is enabled (weight > 0) but the model "
+                f".pkl's joint limits are invalid: {deferred} Fix the model file, "
+                "or set the weight to 0."
+            ) from deferred
         if not (hasattr(self, "min_limits") and hasattr(self, "max_limits")):
             raise RuntimeError(
                 "joint_limit_regularization is enabled (weight > 0) but the "

@@ -390,9 +390,28 @@ def test_limit_frames_validation():
         assert LimitPrior().frames.shape == (J, 3, 3)
     bad = eye.copy()
     bad[1] = np.diag([1.0, 1.0, -1.0])  # a reflection, not a rotation
-    for frames in (eye[:-1], bad):
+    for frames in (eye[:-1], bad, {"not": "frames"}):
         with _with_dd(joint_limits=wide, joint_limit_frames=frames), pytest.raises(ValueError):
             LimitPrior()
+
+
+def test_regressor_raises_on_a_deferred_limits_error():
+    """SMALFitter falls back to wide-open ranges when the limit set is malformed and keeps the error; the regressor
+    penalty raises it instead of training on the fallback."""
+    import types
+
+    from smal_fitter.neuralSMIL.smil_image_regressor import SMILImageRegressor
+
+    J, n = config.N_POSE + 1, config.N_POSE
+    model = types.SimpleNamespace(
+        _joint_limits_error=ValueError("'joint_limit_frames' has shape (1, 3, 3)"),
+        min_limits=torch.full((n, 3), -np.pi),
+        max_limits=torch.full((n, 3), np.pi),
+        rotation_representation="axis_angle",
+    )
+    wide = np.tile(np.array([[-np.pi, np.pi]]), (J, 3, 1))
+    with _with_dd(joint_limits=wide), pytest.raises(RuntimeError, match="joint_limit_frames"):
+        SMILImageRegressor._init_joint_limit_bounds(model)
 
 
 def test_limit_frames_put_the_box_on_the_frame_components():

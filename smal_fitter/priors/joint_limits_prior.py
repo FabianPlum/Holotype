@@ -80,12 +80,15 @@ def _limit_frames_from_dd(dd, atol=1e-4):
     the frame. Without a ``joint_limits`` key the frames mean nothing and are ignored.
 
     Raises:
-        ValueError: wrong shape, non-finite values, or a frame that is not a rotation.
+        ValueError: not numeric, wrong shape, non-finite values, or a frame that is not a rotation.
     """
     frames = dd.get("joint_limit_frames", None)
     if frames is None or dd.get("joint_limits", None) is None:
         return None
-    F = np.asarray(frames, dtype=np.float64)
+    try:
+        F = np.asarray(frames, dtype=np.float64)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"'joint_limit_frames' is not a numeric array: {e}") from e
     expected = (len(dd["J_names"]), 3, 3)
     if F.shape != expected:
         raise ValueError(f"'joint_limit_frames' has shape {F.shape}, expected {expected} (one rotation per joint).")
