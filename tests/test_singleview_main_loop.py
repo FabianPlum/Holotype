@@ -2,10 +2,12 @@
 
 A finished run writes final_model.pth, which the CLAIX chain takes as "run finished" (hpc_files/claix/train.sbatch).
 A run stopped by TrainingDiverged must not write it: the chain would take the diverged run as done.
+The optimizer groups carry the model's group names, and only the backbone group trains at the backbone multiplier.
 """
 
 import copy
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +15,7 @@ import torch
 import torch.nn as nn
 
 import smal_fitter.neuralSMIL.train_smil_regressor as trainer
+from smal_fitter.neuralSMIL.smil_image_regressor import SMILImageRegressor
 from smal_fitter.neuralSMIL.training_config import TrainingConfig
 from smal_fitter.neuralSMIL.training_guards import MAX_CONSECUTIVE_SKIPPED_STEPS, TrainingDiverged
 
@@ -68,7 +71,7 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(trainer.UnifiedSMILDataset, "from_path", staticmethod(lambda *args, **kwargs: _Dataset()))
     monkeypatch.setattr(trainer, "SMILImageRegressor", _Regressor)
 
-    def run(num_epochs, checkpoint=None):
+    def run(num_epochs, checkpoint=None, **sections):
         output = {name: str(tmp_path / name) for name in ("checkpoints", "plots", "visualizations")}
         override = {
             "training_params": {"num_epochs": num_epochs, "batch_size": 2, "num_workers": 0, "seed": 0},
@@ -83,6 +86,8 @@ def run(tmp_path, monkeypatch):
             },
             "device_override": "cpu",
         }
+        for section, values in sections.items():  # more keys of a config section, e.g. model_config={...}
+            override.setdefault(section, {}).update(values)
         trainer.main(checkpoint_path=checkpoint, config_override=override)
         return tmp_path / "checkpoints"
 
@@ -129,3 +134,46 @@ def test_a_diverged_run_stops_without_final_model(run, monkeypatch, tmp_path):
         run(num_epochs=5)
     written = sorted(p.name for p in (tmp_path / "checkpoints").iterdir())
     assert written == ["checkpoint_epoch_0.pth", "checkpoint_epoch_1.pth", "checkpoint_epoch_2.pth"]
+
+
+def test_the_regressor_names_its_parameter_groups():
+    def layer():
+        return nn.Linear(1, 1)
+
+    backbone = SimpleNamespace(get_trainable_parameters=lambda: list(layer().parameters()))
+    model = SimpleNamespace(freeze_backbone=False, backbone=backbone, head_type="transformer_decoder")
+    model.transformer_head = layer()
+    names = [group["name"] for group in SMILImageRegressor.get_trainable_parameters(model)]
+    assert names == ["backbone", "transformer_head"]
+    mlp_head = ["fc1", "fc2", "fc3", "regressor", "ln1", "ln2", "ln3"]
+    model = SimpleNamespace(freeze_backbone=True, head_type="mlp", **{name: layer() for name in mlp_head})
+    assert [group["name"] for group in SMILImageRegressor.get_trainable_parameters(model)] == mlp_head
+
+
+def test_only_the_backbone_group_trains_at_the_backbone_multiplier(run, capsys, tmp_path):
+    def groups(checkpoint):
+        return [(g["name"], g["lr"]) for g in torch.load(checkpoint)["optimizer_state_dict"]["param_groups"]]
+
+    lr = TrainingConfig.get_learning_rate_for_epoch(0)
+    # Single-view-from-multiview with an unfrozen backbone, as the stick and mouse configs train
+    finetune = {"dataset": {"from_multiview": True}, "model_config": {"freeze_backbone": False}}
+    finetune["model_config"]["backbone_lr_multiplier"] = 0.1
+    checkpoints = run(num_epochs=1, **finetune)
+    assert groups(checkpoints / "checkpoint_epoch_0.pth") == [("backbone", lr * 0.1), ("transformer_head", lr)]
+    out = capsys.readouterr().out  # one line per group when training starts
+    assert f"  backbone: lr {lr * 0.1:g}, 2 parameters\n  transformer_head: lr {lr:g}, 2 parameters\n" in out
+
+    # A checkpoint written before the groups had names holds '' for both, and loading the optimizer state brings its
+    # group settings along: the resumed run still goes by the current names
+    old = torch.load(checkpoints / "checkpoint_epoch_0.pth")
+    for group in old["optimizer_state_dict"]["param_groups"]:
+        group["name"] = ""
+    torch.save(old, tmp_path / "unnamed_groups.pth")
+    run(num_epochs=2, checkpoint=str(tmp_path / "unnamed_groups.pth"), **finetune)
+    assert groups(checkpoints / "checkpoint_epoch_1.pth") == [("backbone", lr * 0.1), ("transformer_head", lr)]
+
+    # Elsewhere (here: not from a multi-view file) every group trains at the scheduled rate, as before
+    checkpoints = run(num_epochs=1, model_config={"freeze_backbone": False, "backbone_lr_multiplier": 0.1})
+    assert groups(checkpoints / "checkpoint_epoch_0.pth") == [("backbone", lr), ("transformer_head", lr)]
+    # The MLP head's groups are head groups too
+    assert trainer._group_learning_rate("fc1", lr, 0.1, scale_backbone=True) == lr

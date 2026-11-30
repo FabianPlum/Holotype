@@ -489,6 +489,17 @@ def create_fractional_train_loader_sv(
     return DataLoader(epoch_subset, shuffle=True, **loader_kwargs)
 
 
+def _group_learning_rate(group_name, scheduled_lr, backbone_lr_mult, scale_backbone):
+    """The learning rate of an optimizer parameter group at the curriculum's scheduled rate.
+
+    With scale_backbone (single-view-from-multiview training with an unfrozen backbone) the group named "backbone"
+    trains at scheduled_lr * backbone_lr_mult, as in the multi-view trainer. Every other group (the head's:
+    "transformer_head", or the MLP head's layers) trains at the scheduled rate, and so does the backbone otherwise.
+    The names are SMILImageRegressor.get_trainable_parameters()'s.
+    """
+    return scheduled_lr * backbone_lr_mult if scale_backbone and group_name == "backbone" else scheduled_lr
+
+
 def _training_step(model, x_data_batch, y_data_batch, loss_weights):
     """One batch's forward pass and loss, run as DDP's forward pass under DDP (``ddp_forward``).
 
@@ -1347,8 +1358,16 @@ def load_checkpoint(
                     log("     This usually happens when the model architecture or optimizer")
                     log("     configuration has changed between checkpoint save and resume.")
 
-                # Try to load anyway
+                # Try to load anyway. load_state_dict replaces every group's settings with the checkpoint's, its
+                # name included, and the learning rate per group follows the name (_group_learning_rate): keep the
+                # current names. Checkpoints written before the model named its groups hold '' or 'group_<i>'.
+                current_names = [group.get("name") for group in current_param_groups]
                 optimizer.load_state_dict(checkpoint_optimizer_state)
+                saved_names = [group.get("name") for group in optimizer.param_groups]
+                for group, name in zip(optimizer.param_groups, current_names):
+                    group["name"] = name
+                if saved_names != current_names:
+                    log(f"  Optimizer group names: {saved_names} in the checkpoint, now {current_names}")
                 log("\nOptimizer state loaded successfully")
                 optimizer_loaded = True
         except Exception as opt_error:
@@ -2050,73 +2069,20 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
     initial_lr = TrainingConfig.get_learning_rate_for_epoch(0)
     weight_decay = training_params.get("weight_decay", 1e-4)
 
-    # Get trainable parameters with different learning rates for different components
+    # One optimizer group per parameter group of the model (the backbone if it is not frozen, then the head's),
+    # under the model's group names. Every group starts at the curriculum's first learning rate; the epoch loop sets
+    # each group's rate before its first step (_group_learning_rate) and prints them.
     # Access the underlying model for DDP
     base_model = model.module if is_distributed else model
-    trainable_params = base_model.get_trainable_parameters()
-
-    # For transformer decoder, use a more conservative learning rate
-    if base_model.head_type == "transformer_decoder":
-        # Use much lower learning rate for transformer decoder head (AniMer-style)
-        transformer_lr = initial_lr * 0.01  # 100x smaller learning rate to prevent gradient explosion
-        if not is_distributed or rank == 0:
-            print(f"Using conservative learning rate for transformer decoder: {transformer_lr}")
-
-        # Create separate parameter groups with different learning rates
-        backbone_params = []
-        transformer_params = []
-
-        for param_group in trainable_params:
-            # Use the 'name' field to identify parameter groups
-            group_name = param_group.get("name", "")
-            if group_name == "transformer_head":
-                # Lower learning rate for transformer head
-                transformer_params.append(
-                    {
-                        "params": param_group["params"],
-                        "lr": transformer_lr,
-                        "weight_decay": weight_decay,
-                        "name": group_name,  # Preserve name for debugging
-                    }
-                )
-            else:
-                # Normal learning rate for backbone and other components
-                backbone_params.append(
-                    {
-                        "params": param_group["params"],
-                        "lr": initial_lr,
-                        "weight_decay": weight_decay,
-                        "name": group_name,  # Preserve name for debugging
-                    }
-                )
-
-        # Combine parameter groups
-        trainable_params = backbone_params + transformer_params
-
-        if not is_distributed or rank == 0:
-            print("Optimizer parameter groups created:")
-            print(f"  Backbone/other groups: {len(backbone_params)}")
-            for i, g in enumerate(backbone_params):
-                print(f"    - {g.get('name', 'unnamed')} (lr={g['lr']})")
-            print(f"  Transformer groups: {len(transformer_params)}")
-            for i, g in enumerate(transformer_params):
-                print(f"    - {g.get('name', 'unnamed')} (lr={g['lr']})")
-            print(f"  Total groups: {len(trainable_params)}")
-    else:
-        # For MLP head, add weight decay to all parameters
-        trainable_params = [
-            {
-                "params": param_group["params"],
-                "lr": initial_lr,
-                "weight_decay": weight_decay,
-                "name": param_group.get("name", f"group_{i}"),  # Preserve name for debugging
-            }
-            for i, param_group in enumerate(trainable_params)
-        ]
-        if not is_distributed or rank == 0:
-            print(f"Optimizer parameter groups created: {len(trainable_params)}")
-            for i, g in enumerate(trainable_params):
-                print(f"  - {g.get('name', 'unnamed')} (lr={g['lr']})")
+    trainable_params = [
+        {
+            "params": param_group["params"],
+            "lr": initial_lr,
+            "weight_decay": weight_decay,
+            "name": param_group.get("name", f"group_{i}"),
+        }
+        for i, param_group in enumerate(base_model.get_trainable_parameters())
+    ]
 
     # Use AdamW optimizer (AniMer-style)
     optimizer = optim.AdamW(trainable_params, lr=initial_lr, weight_decay=weight_decay)
@@ -2132,7 +2098,7 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         for i, group in enumerate(optimizer.param_groups):
             num_params = len(group["params"])
             total_params = sum(p.numel() for p in group["params"])
-            print(f"  Group {i}: {num_params} tensors, {total_params:,} total parameters, lr={group['lr']}")
+            print(f"  Group {i} '{group['name']}': {num_params} tensors, {total_params:,} total parameters")
 
     # Blocked cross-validation: each fold writes to its own *_fold{k} directories
     tag = fold_tag(dataset_cfg.get("split_method", "random"), dataset_cfg.get("holdout_fold"), val_ratio, test_ratio)
@@ -2192,13 +2158,12 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         current_lr = TrainingConfig.get_learning_rate_for_epoch(epoch)
 
         # Update learning rate if it has changed. In the single-view-from-multiview
-        # fine-tuning path, backbone (non-head) groups use base_lr * backbone_lr_mult
+        # fine-tuning path, the backbone group uses base_lr * backbone_lr_mult
         # (mirrors the multi-view trainer); everything else uses the scheduled LR.
         for param_group in optimizer.param_groups:
-            apply_backbone_mult = (
-                from_multiview and not freeze_backbone_flag and param_group.get("name", "") != "transformer_head"
+            target_lr = _group_learning_rate(
+                param_group.get("name"), current_lr, backbone_lr_mult, from_multiview and not freeze_backbone_flag
             )
-            target_lr = current_lr * backbone_lr_mult if apply_backbone_mult else current_lr
             if param_group["lr"] != target_lr:
                 param_group["lr"] = target_lr
                 if not is_distributed or rank == 0:
@@ -2206,6 +2171,12 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
                         f"Learning rate updated to {target_lr} "
                         f"(group '{param_group.get('name', '?')}') at epoch {epoch}"
                     )
+        # The learning rates this launch starts with, one line per group
+        if epoch == start_epoch and (not is_distributed or rank == 0):
+            print(f"Learning rates at epoch {epoch}:")
+            for param_group in optimizer.param_groups:
+                num_values = sum(p.numel() for p in param_group["params"])
+                print(f"  {param_group.get('name', '?')}: lr {param_group['lr']:g}, {num_values:,} parameters")
 
         # Photometric augmentation on for training, off for validation. The
         # single-view-from-multiview dataset shares one object across the

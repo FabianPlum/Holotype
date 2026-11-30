@@ -3663,7 +3663,9 @@ class SMILImageRegressor(SMALFitter):
         Get trainable parameters (excludes frozen backbone if freeze_backbone=True).
 
         Returns:
-            List of trainable parameter groups
+            List of trainable parameter groups, each with a "name": "backbone" for the backbone, and the attribute
+            name of each head module ("transformer_head", or "fc1" ... "ln3" for the MLP head). The single-view
+            trainer sets the learning rate per group by this name (the backbone group can train at a lower rate).
         """
         trainable_params = []
 
@@ -3671,22 +3673,16 @@ class SMILImageRegressor(SMALFitter):
         if not self.freeze_backbone:
             backbone_params = self.backbone.get_trainable_parameters()
             if backbone_params:
-                trainable_params.append({"params": backbone_params, "lr": 1e-5})  # Lower LR for backbone
+                # Lower LR for backbone
+                trainable_params.append({"params": backbone_params, "lr": 1e-5, "name": "backbone"})
 
         # Add regression head parameters based on type
         if self.head_type == "mlp":
             trainable_params.extend(
-                [
-                    {"params": self.fc1.parameters()},
-                    {"params": self.fc2.parameters()},
-                    {"params": self.fc3.parameters()},
-                    {"params": self.regressor.parameters()},
-                    {"params": self.ln1.parameters()},
-                    {"params": self.ln2.parameters()},
-                    {"params": self.ln3.parameters()},
-                ]
+                {"params": getattr(self, name).parameters(), "name": name}
+                for name in ("fc1", "fc2", "fc3", "regressor", "ln1", "ln2", "ln3")
             )
         elif self.head_type == "transformer_decoder":
-            trainable_params.append({"params": self.transformer_head.parameters()})
+            trainable_params.append({"params": self.transformer_head.parameters(), "name": "transformer_head"})
 
         return trainable_params
