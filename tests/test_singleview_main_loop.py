@@ -1,7 +1,8 @@
 """The single-view trainer's main loop on a stand-in dataset and model (CPU; no SMIL fit, backbone or HDF5).
 
 A finished run writes final_model.pth, which the CLAIX chain takes as "run finished" (hpc_files/claix/train.sbatch).
-A run stopped by TrainingDiverged must not write it: the chain would take the diverged run as done.
+A run stopped by TrainingDiverged must not write it: the chain would take the diverged run as done. A batch with a
+non-finite loss is left out of the epoch's training loss.
 The optimizer groups carry the model's group names, and only the backbone group trains at the backbone multiplier.
 Optimizer steps are clipped at the config's optimizer.gradient_clip_norm. A resume checkpoint that cannot be loaded
 stops the run.
@@ -128,6 +129,9 @@ def test_a_finished_run_writes_final_model(run, capsys):
     resumed = torch.load(checkpoints / "final_model.pth")
     assert resumed["epoch"] == 1 and _same_weights(resumed["model_state_dict"], last["model_state_dict"])
     assert (resumed["train_loss"], resumed["train_losses"]) == (last["train_loss"], last["train_losses"])
+    # Also when the config now ends before the checkpoint's epoch: final_model.pth keeps the epoch it holds
+    run(num_epochs=1, checkpoint=str(checkpoints / "checkpoint_epoch_1.pth"))
+    assert torch.load(checkpoints / "final_model.pth")["epoch"] == 1
 
 
 def test_a_diverged_run_stops_without_final_model(run, monkeypatch, tmp_path):
@@ -138,6 +142,23 @@ def test_a_diverged_run_stops_without_final_model(run, monkeypatch, tmp_path):
         run(num_epochs=5)
     written = sorted(p.name for p in (tmp_path / "checkpoints").iterdir())
     assert written == ["checkpoint_epoch_0.pth", "checkpoint_epoch_1.pth", "checkpoint_epoch_2.pth"]
+
+
+def test_a_non_finite_batch_is_left_out_of_the_epoch_loss(run, monkeypatch, capsys):
+    calls = iter(range(10**6))
+    loss_on_indices = _Regressor.compute_batch_loss
+
+    def nan_in_the_second_batch(self, *args, **kwargs):
+        loss, components = loss_on_indices(self, *args, **kwargs)
+        if next(calls) == 1:  # its optimizer step is skipped, and its loss would make the epoch's average NaN
+            loss = loss * float("nan")
+            components = {"total": loss.detach()}
+        return loss, components
+
+    monkeypatch.setattr(_Regressor, "compute_batch_loss", nan_in_the_second_batch)
+    final = torch.load(run(num_epochs=1) / "final_model.pth")
+    assert np.isfinite(final["train_losses"]).all() and np.isfinite(final["train_loss"])
+    assert "Warning: epoch 0: 1 non-finite training batches, 1 optimizer steps skipped" in capsys.readouterr().out
 
 
 def test_the_regressor_names_its_parameter_groups():

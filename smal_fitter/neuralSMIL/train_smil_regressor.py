@@ -559,6 +559,7 @@ def train_epoch(
     total_loss = 0.0
     num_batches = 0
     skipped_steps = 0  # optimizer steps dropped because the gradients were not finite
+    nonfinite_batches = 0  # batches whose loss was not finite (left out of the epoch averages)
     grad_norms = []  # pre-clip gradient norm of every step taken (the epoch summary prints mean, max and clipped steps)
 
     # Track parameter-specific errors
@@ -600,8 +601,11 @@ def train_epoch(
             if not has_data:
                 continue
 
-            # Record loss and parameter errors
+            # Record loss and parameter errors; a non-finite batch would make the epoch average NaN
             batch_loss = loss.item()
+            if not np.isfinite(batch_loss):
+                nonfinite_batches += 1
+                continue
             total_loss += batch_loss
             num_batches += 1
 
@@ -633,8 +637,10 @@ def train_epoch(
                 torch.cuda.empty_cache()
             continue
 
-    if rank == 0 and skipped_steps:
-        print(f"Warning: epoch {epoch}: {skipped_steps} optimizer steps skipped")
+    if rank == 0 and (nonfinite_batches or skipped_steps):
+        print(
+            f"Warning: epoch {epoch}: {nonfinite_batches} non-finite training batches, {skipped_steps} optimizer steps skipped"
+        )
     # The replicas must be identical after synchronised updates; a difference means the gradients were not all-reduced
     if is_distributed:
         check_replicas(model, epoch, rank)
@@ -645,7 +651,9 @@ def train_epoch(
         avg_param_errors[param_name] = param_errors[param_name] / max(num_batches, 1)
 
     step_stats = {"skipped_steps": skipped_steps, "skip_streak": skip_streak, **grad_norm_stats(grad_norms, clip_norm)}
-    return total_loss / max(num_batches, 1), avg_param_errors, step_stats
+    # NaN, not 0, when every batch was non-finite: the history must not show a perfect epoch
+    avg_loss = total_loss / num_batches if num_batches else (float("nan") if nonfinite_batches else 0.0)
+    return avg_loss, avg_param_errors, step_stats
 
 
 def validate_epoch(model, val_loader, criterion, device, epoch, loss_weights, is_distributed=False, rank=0):
@@ -1372,7 +1380,12 @@ def load_checkpoint(
                 for group, name in zip(optimizer.param_groups, current_names):
                     group["name"] = name
                 if saved_names != current_names:
-                    log(f"  Optimizer group names: {saved_names} in the checkpoint, now {current_names}")
+                    log(
+                        f"  Optimizer group names: {saved_names} in the checkpoint, now {current_names}. The learning"
+                        " rates follow the current names, so a group's rate can change on this resume: in fine-tunes"
+                        " from a multi-view model, earlier trainers scaled every group not named 'transformer_head'"
+                        " by backbone_lr_mult (rates per group are printed at the first epoch)"
+                    )
                 log("\nOptimizer state loaded successfully")
                 optimizer_loaded = True
         except Exception as opt_error:
@@ -2365,7 +2378,7 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
     if (not is_distributed or rank == 0) and not is_test_mode:
         final_model_path = os.path.join(output_config["checkpoint_dir"], "final_model.pth")
         save_checkpoint(
-            num_epochs - 1,
+            max(num_epochs, start_epoch) - 1,
             model.module if is_distributed else model,
             optimizer,
             train_losses[-1] if train_losses else None,

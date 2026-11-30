@@ -3109,7 +3109,7 @@ def main(config: dict):
             model,
             optimizer,
             scheduler,
-            config["num_epochs"] - 1,
+            max(config["num_epochs"], start_epoch) - 1,
             config,
             {"training_history": training_history},
             os.path.join(config["checkpoint_dir"], "final_model.pth"),
