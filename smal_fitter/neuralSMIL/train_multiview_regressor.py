@@ -2184,6 +2184,7 @@ def save_checkpoint(model, optimizer, scheduler, epoch, config, metrics, filepat
         # or None. A limits-trained checkpoint deployed against a model file
         # without (or with different) limits is otherwise undetectable.
         "joint_limits": smal_model_config.dd.get("joint_limits", None),
+        "joint_limit_frames": smal_model_config.dd.get("joint_limit_frames", None),
     }
     save_atomically(checkpoint, filepath)  # a save cut short leaves the previous file, never a truncated one
     print(f"Checkpoint saved: {filepath}")

@@ -12,7 +12,7 @@ from smal_fitter.p3d_renderer import Renderer
 from smal_model.smal_torch import SMAL
 from smal_fitter.utils import eul_to_axis
 
-from smal_fitter.priors.joint_limits_prior import LimitPrior
+from smal_fitter.priors.joint_limits_prior import LimitPrior, to_limit_frame
 
 import config
 
@@ -125,10 +125,11 @@ class SMALFitter(nn.Module):
             # and fall back to wide-open ranges meanwhile.
             self._joint_limits_error = e
             print(
-                f"WARNING: invalid 'joint_limits' in the model file: {e} "
+                f"WARNING: invalid joint limits in the model file: {e} "
                 "Using wide-open ranges; the limit loss (w_limit > 0) will raise."
             )
             _dd_orig = config.dd
+            # without 'joint_limits' any 'joint_limit_frames' are ignored as well
             config.dd = {k: v for k, v in _dd_orig.items() if k != "joint_limits"}
             try:
                 limit_prior = LimitPrior()
@@ -137,6 +138,12 @@ class SMALFitter(nn.Module):
         # exclude root joint
         self.max_limits = torch.FloatTensor(limit_prior.max_values[3:]).view(config.N_POSE, 3).to(device)
         self.min_limits = torch.FloatTensor(limit_prior.min_values[3:]).view(config.N_POSE, 3).to(device)
+        # Optional per-joint limit frames ('joint_limit_frames'): the bounds then apply to F^T theta
+        self.limit_frames = (
+            None
+            if limit_prior.frames is None
+            else torch.as_tensor(limit_prior.frames[1:], dtype=torch.float32, device=device)
+        )
 
         global_rotation_np = eul_to_axis(np.array([-np.pi / 2, 0, -np.pi / 2]))
         global_rotation = (
@@ -229,13 +236,13 @@ class SMALFitter(nn.Module):
         if w_limit > 0:
             if self._joint_limits_error is not None:
                 raise ValueError(
-                    "Limit loss is enabled (w_limit > 0) but the model's 'joint_limits' "
-                    f"is invalid: {self._joint_limits_error}"
+                    "Limit loss is enabled (w_limit > 0) but the model's joint limits "
+                    f"are invalid: {self._joint_limits_error}"
                 )
-            zeros = torch.zeros_like(batch_params["joint_rotations"])
+            joint_rot = to_limit_frame(batch_params["joint_rotations"], self.limit_frames)
+            zeros = torch.zeros_like(joint_rot)
             objs["limit"] = w_limit * torch.mean(
-                torch.max(batch_params["joint_rotations"] - self.max_limits, zeros)
-                + torch.max(self.min_limits - batch_params["joint_rotations"], zeros)
+                torch.max(joint_rot - self.max_limits, zeros) + torch.max(self.min_limits - joint_rot, zeros)
             )
 
         if w_pose > 0:

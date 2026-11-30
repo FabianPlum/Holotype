@@ -171,6 +171,12 @@ The `.pkl` stores **radians**: −90° appears as `-1.5708`, and unconstrained a
   Default is `0.0` = off. If the weight is anywhere > 0 in your curriculum and the model has no usable `joint_limits`, training stops at model construction with a clear error instead of silently ignoring it. "No usable" covers two cases: the `.pkl` has no `joint_limits` key at all, **or** every joint and axis is left at the full ±180° (= free), which is an authored key that can never constrain anything. That last case is a hard error when the network predicts **6D** rotations — those are converted to canonical axis-angle (|θ| ≤ π), so the penalty would be exactly zero for every possible prediction — and a warning in **axis-angle** mode, where it still fires past ±180° and so acts as a "keep rotations canonical" regulariser rather than a true no-op.
 
 
+### Limit frames (`joint_limit_frames`, written outside Blender for now)
+
+By default every joint's box lies on the **model** axes. A hinge whose axis is oblique to them (most insect leg joints) then needs a wide range on two or three axes to cover its one arc, and the box corners allow sideways bends the animal never makes. A model `.pkl` can therefore carry an optional `joint_limit_frames` key, shape `(J, 3, 3)`: one rotation matrix per joint (in `J_names` order) whose columns are that joint's frame axes in model coordinates. With it, `joint_limits[j]` bounds the components `F_j^T θ_j` of the joint's axis-angle rotation in its own frame, so a box can be wide about the hinge axis and narrow about the other two. This is exact (a rotation by θ in model coordinates is the rotation by `F^T θ` in the frame). All four consumers above apply it; without the key nothing changes.
+
+The add-on does not read or write this key yet (bones are imported pointing along +Z, and the exporter keeps whatever `joint_limit_frames` the source `.pkl` carried, without rebuilding it from the bones), so for now such models are built by script, e.g. `SMILy_STICK_limits_v1_1.pkl`.
+
 
 ## Appendix: screenshot index
 

@@ -1505,6 +1505,7 @@ def save_checkpoint(
         # or None. A limits-trained checkpoint deployed against a model file
         # without (or with different) limits is otherwise undetectable.
         "joint_limits": config.dd.get("joint_limits", None),
+        "joint_limit_frames": config.dd.get("joint_limit_frames", None),
     }
     if checkpoint_config is not None:
         state["config"] = checkpoint_config

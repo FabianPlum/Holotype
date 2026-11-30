@@ -20,7 +20,7 @@ import pickle as pkl
 
 from smal_model.smal_torch import SMAL
 from smal_fitter.utils import eul_to_axis
-from smal_fitter.priors.joint_limits_prior import _ranges_from_joint_limits
+from smal_fitter.priors.joint_limits_prior import _limit_frames_from_dd, _ranges_from_joint_limits, to_limit_frame
 
 nn = torch.nn
 
@@ -69,6 +69,19 @@ def _joint_limit_tensors_from_dd(dd, device):
     min_limits = torch.FloatTensor(min_values[3:]).view(n_pose, 3).to(device)
     max_limits = torch.FloatTensor(max_values[3:]).view(n_pose, 3).to(device)
     return min_limits, max_limits, error
+
+
+def _limit_frames_tensor_from_dd(dd, device):
+    """Optional per-joint limit frames ('joint_limit_frames') as an (N_POSE, 3, 3) tensor (root
+    excluded), or None; plus the deferred ValueError if the key is malformed (then None)."""
+    try:
+        frames = _limit_frames_from_dd(dd)
+    except ValueError as e:
+        print(f"WARNING: invalid 'joint_limit_frames' in the model file: {e} The limit loss (w_limit > 0) will raise.")
+        return None, e
+    if frames is None:
+        return None, None
+    return torch.as_tensor(frames[1:], dtype=torch.float32, device=device), None
 
 
 class SMAL3DFitter(nn.Module):
@@ -146,6 +159,9 @@ class SMAL3DFitter(nn.Module):
         # the error to the first forward pass with w_limit > 0 (Stage.forward()) and
         # fall back to wide-open ranges meanwhile.
         self.min_limits, self.max_limits, self._joint_limits_error = _joint_limit_tensors_from_dd(dd, device)
+        self.limit_frames, frames_error = _limit_frames_tensor_from_dd(dd, device)
+        if self._joint_limits_error is None:
+            self._joint_limits_error = frames_error
 
         # Use this to restrict global rotation if necessary
         self.global_mask = torch.ones(1, 3).to(device)
@@ -465,10 +481,10 @@ class Stage:
         if self.consider_loss("limit"):
             if self.smal_3d_fitter._joint_limits_error is not None:
                 raise ValueError(
-                    "Limit loss is enabled (w_limit > 0) but the model's 'joint_limits' "
-                    f"is invalid: {self.smal_3d_fitter._joint_limits_error}"
+                    "Limit loss is enabled (w_limit > 0) but the model's joint limits "
+                    f"are invalid: {self.smal_3d_fitter._joint_limits_error}"
                 )
-            joint_rot = self.smal_3d_fitter.joint_rot
+            joint_rot = to_limit_frame(self.smal_3d_fitter.joint_rot, self.smal_3d_fitter.limit_frames)
             max_limits = self.smal_3d_fitter.max_limits
             min_limits = self.smal_3d_fitter.min_limits
             zeros = torch.zeros_like(joint_rot)
