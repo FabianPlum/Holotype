@@ -1200,6 +1200,11 @@ def load_checkpoint(
 
     Returns:
         Tuple of (start_epoch, train_losses, val_losses, train_param_errors, val_param_errors, best_val_loss)
+
+    Raises:
+        FileNotFoundError if checkpoint_path does not exist, and RuntimeError if the checkpoint cannot be loaded:
+        a resume never falls back to training from scratch. (Only the optimizer state may fail to load; the run
+        then continues from the checkpoint's weights and epoch with a fresh optimizer, and says so.)
     """
 
     # Helper to print only on main process
@@ -1261,7 +1266,7 @@ def load_checkpoint(
         # SMALFitter (global_rotation, trans, joint_rotations, log_beta_scales,
         # betas_trans) carry a leading dim equal to the batch size, so resuming
         # with a different batch size than the checkpoint was made with would
-        # otherwise silently fall back to training from scratch. These params are
+        # otherwise fail the resume. These params are
         # overwritten every forward pass, so skipping them loses nothing.
         current_state = model.state_dict()
         filtered_state_dict = {}
@@ -1423,11 +1428,11 @@ def load_checkpoint(
         return start_epoch, train_losses, val_losses, train_param_errors, val_param_errors, best_val_loss
 
     except SplitMismatchError:
-        raise  # never fall back to training from scratch on a split mismatch
+        raise  # with its own message
     except Exception as e:
-        log(f"Error loading checkpoint: {e}")
-        log("Starting training from scratch...")
-        return 0, [], [], [], [], float("inf")
+        # Stop: training from scratch instead would, in a chain of jobs, silently restart the run and overwrite its
+        # best_model.pth and periodic checkpoints
+        raise RuntimeError(f"Could not resume from checkpoint {checkpoint_path}: {type(e).__name__}: {e}") from e
 
 
 def save_checkpoint(

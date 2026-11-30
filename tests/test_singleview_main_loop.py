@@ -3,7 +3,8 @@
 A finished run writes final_model.pth, which the CLAIX chain takes as "run finished" (hpc_files/claix/train.sbatch).
 A run stopped by TrainingDiverged must not write it: the chain would take the diverged run as done.
 The optimizer groups carry the model's group names, and only the backbone group trains at the backbone multiplier.
-Optimizer steps are clipped at the config's optimizer.gradient_clip_norm.
+Optimizer steps are clipped at the config's optimizer.gradient_clip_norm. A resume checkpoint that cannot be loaded
+stops the run.
 """
 
 import copy
@@ -193,3 +194,20 @@ def test_steps_are_clipped_at_the_configs_gradient_clip_norm(run, capsys, tmp_pa
     for clip_norm, clipped in ((1e-9, 6), (1e9, 0)):
         run(num_epochs=1, training_params={"gradient_clip_norm": clip_norm})
         assert f"; {clipped} of 6 steps clipped" in capsys.readouterr().out
+
+
+def test_a_resume_checkpoint_that_cannot_be_loaded_stops_the_run(run, tmp_path):
+    checkpoints = run(num_epochs=1)
+    best = (checkpoints / "best_model.pth").read_bytes()
+    # A checkpoint cut short, given on the command line, and a file that is no checkpoint, given in the config.
+    # Training from scratch instead would overwrite the run's best_model.pth and checkpoints.
+    (tmp_path / "truncated.pth").write_bytes((checkpoints / "checkpoint_epoch_0.pth").read_bytes()[:500])
+    torch.save({"weights": torch.zeros(1)}, tmp_path / "other.pth")
+    with pytest.raises(RuntimeError, match="Could not resume from checkpoint .*truncated.pth"):
+        run(num_epochs=2, checkpoint=str(tmp_path / "truncated.pth"))
+    with pytest.raises(RuntimeError, match="Could not resume from checkpoint .*other.pth: KeyError"):
+        run(num_epochs=2, training_params={"resume_checkpoint": str(tmp_path / "other.pth")})
+    with pytest.raises(FileNotFoundError):
+        run(num_epochs=2, checkpoint=str(tmp_path / "missing.pth"))
+    assert (checkpoints / "best_model.pth").read_bytes() == best
+    assert not (checkpoints / "checkpoint_epoch_1.pth").exists()
