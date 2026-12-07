@@ -134,7 +134,14 @@ CFG = dict(
     end_skin_vox=3.0,  # ... longer than this many voxels
     head_votes={"thin_stretch": 1.0, "end_length": 1.0, "gap": 0.5, "appendages": 0.5},
     gaster_calib={"b_a_4": (0.368, 1.116), "b_a_5": (0.903, 1.114)},  # round 3's gaster_landmarks template constants
+    # ---- option (off by default = the frozen method): deep-constriction choice of b_a_1 (stage.py --trunk-b1-deep-rel)
+    b1_deep_rel=None,  # e.g. 0.47: b_a_1 = the most anterior waist candidate with rw <= b1_deep_rel x r_meso when it
+    #                    lies behind the frozen choice (a shallow mesosomal groove in front of the deep propodeum-
+    #                    petiole constriction); the frozen choice otherwise
+    b1_deep_ratio=1.5,  # ... and only when the frozen candidate is >= this x wider than the deep one (two near-equal
+    #                     constrictions straddling b1_deep_rel are left to the frozen rule); used only with b1_deep_rel
 )
+OPTION_KEYS = ("b1_deep_rel", "b1_deep_ratio")  # recorded in trunk.json `options` when b1_deep_rel is set
 
 TRUNK_DOC = {
     "frames": "Working frame: x_frame = R @ (x_scan - origin_scan), R = frame.rotation_scan_to_canonical (rows = frame "
@@ -669,6 +676,25 @@ def place_trunk_joints(s, r, rw, rs, f, BL):
         info["why"] = "no_propodeum_constriction"
         return out, info
     q1 = max(ant)
+    if CFG["b1_deep_rel"] is not None:
+        # option: the propodeum-petiole articulation is a deep constriction (rw <= 0.31 r_meso on the annotated
+        # development specimens); a markedly shallower candidate in front of a deep one is a groove of the
+        # mesosoma (metanotal / mesopropodeal groove). Thresholds are ratios of radii (dimensionless).
+        deep = [q for q in ant if rw[q] <= CFG["b1_deep_rel"] * r_m]
+        if deep and max(deep) != q1:
+            qd = max(deep)
+            ratio = float(rw[q1]) / max(float(rw[qd]), 1e-9)
+            ok_ratio = not CFG["b1_deep_ratio"] or ratio >= CFG["b1_deep_ratio"]
+            info["b_a_1_deep_choice"] = {
+                "frozen_pctBL": round(100 * s[q1] / BL, 2),
+                "frozen_rel": round(float(rw[q1] / r_m), 3),
+                "deep_pctBL": round(100 * s[qd] / BL, 2),
+                "deep_rel": round(float(rw[qd] / r_m), 3),
+                "ratio": round(ratio, 3),
+                "reselected": bool(ok_ratio),
+            }
+            if ok_ratio:
+                q1 = qd
     out["b_a_1"] = (float(s[q1]), "propodeum_petiole_constriction", float(np.clip(1.2 - 1.5 * rw[q1] / r_m, 0.2, 0.9)))
     # ---- b_a_3: where the gaster's anterior face stops dropping (srefine._drop_end idea), snapped to a constriction
     g = np.gradient(rw, s)
@@ -1212,6 +1238,8 @@ def run(name, mesh_path, out_dir, frame_prior=None, write=True):
         "timing_s": tm,
         "seconds": round(seconds, 1),
     }
+    if CFG["b1_deep_rel"] is not None:  # options in use (off by default: the frozen product has no such key)
+        res["options"] = {k: CFG[k] for k in OPTION_KEYS}
     if write:
         np.savez_compressed(
             os.path.join(od, "trunk.npz"),

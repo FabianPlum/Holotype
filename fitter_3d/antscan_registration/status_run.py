@@ -19,7 +19,7 @@ import traceback
 
 import numpy as np
 
-from . import VERSION, setup
+from . import setup
 from . import steps as ST
 
 SUMMARY_COLS = [
@@ -72,6 +72,7 @@ SUMMARY_COLS = [
 
 
 ERROR_KEYS = (
+    "tarsus_error",  # levers C1 / C1a (absent without them: clearing it changes nothing)
     "evidence_error",
     "decision_error",
     "cover_error",
@@ -79,6 +80,7 @@ ERROR_KEYS = (
     "checks_error",
     "bundle_error",
     "overlay_error",
+    "untwist_error",  # lever UT (absent without it)
 )
 
 
@@ -234,7 +236,13 @@ def mandible_codes(d, E, S):
             c = 2 if len(ver) >= 2 else 7
             d["part_code"][j] = c
             d["part_reasons"][pn] = [
-                ("recovered" if c == 2 else "recovered_estimated") + " mandible base: " + ", ".join(ver)
+                ("recovered" if c == 2 else "recovered_estimated")
+                + (
+                    " mandible base (moved to the mirror image of the partner base, mandible.py option mirror): "
+                    if rec[pn].get("kind") == "mirror"
+                    else " mandible base: "
+                )
+                + ", ".join(ver)
             ]
             changed = True
     if changed:
@@ -245,6 +253,75 @@ def mandible_codes(d, E, S):
         )
         d["specimen"]["mandibles_measurable"] = int(sum(int(code[t.idx[m]]) in S.MEASURABLE for m in ("ma_l", "ma_r")))
     return d
+
+
+def _len_vs(D, S):
+    """vertex status for the consumers of lengths (unposed bundle fill, stage file): the status's own, or with lever A1
+    in scope 'status' the length view (a promoted coxa stays an estimate)"""
+    lv = D.get("length_view")
+    if not lv:
+        return D["vertex_status"]
+    return np.asarray(lv["part_code"], int)[S.tpl().dom].astype(np.int8).tolist()
+
+
+def _len_grade_inputs(D, sp):
+    """(specimen dict, segments, part codes) for the model grade: the status's own, or with lever A1 in scope 'status'
+    the promoted coxae counted as not measurable (rs.status.length_view)"""
+    lv = D.get("length_view")
+    if not lv:
+        return sp, D["segments"], D["part_code"]
+    est = set(lv["segments_estimate"])
+    seg = {
+        k: (
+            [7, ["length view: coxa base verified by socket predictions only (lever A1, scope status)"] + list(v[1])]
+            if k in est
+            else v
+        )
+        for k, v in D["segments"].items()
+    }
+    return dict(sp, n_measurable=int(sp["n_measurable"]) - len(est)), seg, lv["part_code"]
+
+
+def _stage_srow(D, S, reginfo_n, params_source, ver, Ks, expl):
+    """status / provenance of one stage-file row"""
+    return dict(
+        vertex_status=_len_vs(D, S),
+        part_code=(D.get("length_view") or {}).get("part_code", D["part_code"]),
+        part_status=D["part_status"],
+        specimen_class=D["specimen"]["specimen_class"],
+        params_source=params_source,
+        provenance=dict(
+            pipeline_version=ver,
+            status_version=S.status_version(Ks),
+            jfile=D["jfile"],
+            registration=reginfo_n.get("status"),
+            lbs_energy_share=reginfo_n.get("lbs_energy_share"),
+            **({"exploratory": expl} if expl else {}),
+        ),
+    )
+
+
+def _write_untwist(out, ordered, items, DEC, FI, population, man, ver, expl):
+    """lever UT (untwist.py): the twist-free bundle with this run's classes and fill decisions in OUT/export_untwist/.
+    It carries this run's version label and record. A failure is recorded as untwist_error and changes nothing else."""
+    from . import untwist as UT
+
+    try:
+        bu, qa = FI.make_bundle(
+            items,
+            os.path.join(out, UT.DIRNAME, "uc1_bundle.npz"),
+            version=ver,
+            population_path=population,
+            exploratory=expl,
+            untwist=True,
+        )
+        cls_b = np.array([DEC[n]["specimen"]["specimen_class"] for n in ordered])
+        UT.write_bundle_files(out, bu, cls_b, ordered)
+        UT.write_readme(out, out, ver)
+        UT.write_summary(out, UT.summary(ver, ordered, DEC, qa, {}, record=expl))
+    except Exception as e:
+        for n in ordered:
+            man[n]["untwist_error"] = f"{type(e).__name__}: {e} | {traceback.format_exc(limit=4)[-700:]}"
 
 
 def run(
@@ -261,15 +338,43 @@ def run(
     sigs=None,
     population=None,
     model=None,
+    priors=None,
+    tarsus=None,
+    levers=None,
+    headend=None,
+    um_flag="tree",
+    untwist=False,
+    version=None,
+    record=None,
 ):
     """status step on OUT/registration + OUT/joints (see the module docstring). sigs: {name: signature of the final
     registration and its inputs} for the evidence cache; population: path of the population reference of the unposed
     mesh, 'none', or None for the shipped one; manifest: {name: row} that is updated in place (when None, a
-    manifest.jsonl is written here)."""
+    manifest.jsonl is written here).
+    Options of regpipe-2.2-rc2 (all off by default; then every output is regpipe-1.1's):
+      K: levers A1 / A5 (rs.status.LEVER_K: ROOT_VERIFY, LR_SIDE), E1 / E2 (HONESTY), the status options (OPTION_K)
+      priors: the recovery step's segment-length prior (lever A5's population prediction; None = the shipped one)
+      tarsus: None or the options of lever C1 / C1a, dict(unit=False, K, states, priors[, advisory=True])
+              (tarsus.py): C1 = the truncation test as a segment rule, the `tarsus` block of the status json, the
+              whole-tarsus columns appended to the tables; C1a (advisory) = the same test written as advice only
+              (status json `truncation_advisory`, summary.csv columns trunc_adv_<limb>, truncation_advisory.csv)
+      levers: the active lever keys of the run (levers.active), None = derived from the status-level options here
+      headend: lever G, {name: verdict dict of headend.run_step} or None (off); only the specimen class reads it
+      um_flag: lever UM ('tree' = regpipe-1.1, 'doc' = the flags' definition)
+      untwist: lever UT: ALSO write OUT/export_untwist/ with the twist-free bundle (no decision, class, length, flag,
+              morphometric value or file of OUT/export/ changes)
+      version, record: the version label and the record of the run (recipes.version_label / recipes.record); None
+              = derived from the levers and the status options given here
+    Every option is stamped the same way: `version` in the outputs and the record `exploratory` in the status json,
+    summary.json, uc1_bundle.json, the bundles and the stage file's provenance; summary.csv gets a last column
+    `exploratory`; EXPLORATORY.json marks the tree. None of it is written with every option off."""
+    from . import recipes as RC
+
     model = setup(model)
     from fitter_3d.antscan_registration.parts import cover04 as CV
     from fitter_3d.antscan_registration.parts import partconf
     from fitter_3d.antscan_registration.parts.rs import export as X
+    from fitter_3d.antscan_registration.parts.rs import honesty as HN
     from fitter_3d.antscan_registration.parts.rs import io as rio
     from fitter_3d.antscan_registration.parts.rs import morpho as MO
     from fitter_3d.antscan_registration.parts.rs import run as RR
@@ -281,14 +386,53 @@ def run(
     t00 = time.time()
     K = K or {}
     Ks = dict(S.DEFAULT_K, **{k: v for k, v in K.items() if k in S.DEFAULT_K})
+    Ks.update(S.options_given(K))  # options of the status (rs.status.OPTION_K): only when set, so that a run without
+    # them stores the K dict of regpipe-1.1
+    # lever E: its keys enter the status only when given (with the lever off Ks is regpipe-1.1's)
+    Ks.update({k: v for k, v in K.items() if k in HN.HONESTY_K})
+    Kl = {k: v for k, v in K.items() if k in S.LEVER_K}
+    if S.levers_on(Kl):  # levers A1 / A5 (default off): only then do their constants enter the decision and the
+        S.check_levers(Kl)  # records; with every lever off Ks, the status files and the tables are regpipe-1.1's
+        Ks.update(dict(S.LEVER_K, **Kl))
     Kg = {k: v for k, v in K.items() if k in GR.K_GRADE}
+    if levers is None:  # called on its own: the levers that act in this step
+        levers = []
+        if Ks.get("ROOT_VERIFY"):
+            levers.append("A1" if Ks["ROOT_VERIFY"] == "two" else f"A1[{Ks['ROOT_VERIFY'].replace('_', '-')}]")
+        if Ks.get("LR_SIDE"):
+            levers.append("A5" if Ks["LR_SIDE"] == "shorter" else f"A5[{Ks['LR_SIDE'].replace('_', '-')}]")
+        if tarsus and not tarsus.get("advisory"):
+            levers.append("C1")
+        if Ks.get("HONESTY") in ("e1", "all"):
+            levers.append("E1")
+        if Ks.get("HONESTY") in ("e2", "all"):
+            levers.append("E2")
+        if headend is not None:
+            levers.append("G")
+        if tarsus and tarsus.get("advisory"):
+            levers.append("C1a")
+        if um_flag != "tree":
+            levers.append("UM")
+        if untwist:
+            levers.append("UT")
+    advisory = bool(tarsus and tarsus.get("advisory"))  # C1a: the truncation test without its segment rule
+    if version is None:  # called on its own: the label of the levers and the status options
+        keys = RC.option_keys(levers, Ks)
+        version = RC.version_label(keys)
+        record = RC.record(version, keys)
+    ver = version  # regpipe-1.1 with every option off: the output files are regpipe-1.1's
+    expl = record  # None with every option off: nothing below writes a stamp
+    if expl and untwist:  # lever UT: the rule's version (the key cannot say it)
+        from fitter_3d.antscan_registration.parts import uc1_unpose as _U
+
+        expl = dict(expl, options=dict(expl.get("options") or {}, untwist_version=_U.UNTWIST_VERSION))
     for d in ("evidence", "status", "routes", "overlays", "export"):
         os.makedirs(os.path.join(out, d), exist_ok=True)
     regs, joints_dir = f"{out}/registration", f"{out}/joints"
     sigs = sigs or {}
 
     def pmap(fn, jobs_, fail):
-        return ST.pool_map(fn, jobs_, jobs, ST.worker_init, (model, partconf.CACHE), fail)
+        return ST.pool_map(fn, jobs_, jobs, ST.worker_init, (model, partconf.CACHE, partconf.LIMB_BASE_MARKER), fail)
 
     A = dict(
         out=out,
@@ -303,6 +447,8 @@ def run(
         no_xsec=False,
         force=force,
     )
+    if um_flag != "tree":  # lever UM: read by rs.run._post_one -> rs.morpho.measure
+        A["um_flag"] = um_flag
     man = manifest if manifest is not None else {n: dict(name=n) for n in names}
     for n in names:  # errors of an earlier status step do not carry over
         for k in ERROR_KEYS:
@@ -335,11 +481,36 @@ def run(
             EV[n] = S.load_evidence(p)
             if not EV[n].get("has_kink"):
                 S.add_kink(EV[n], EV[n]["limbs_dir"])
+            if headend and n in headend:  # lever G: the verdict of the registration both ways (not cached)
+                EV[n]["headend_check"] = headend[n]
+    # ---- levers C1 / C1a (only when switched on): facts and truncation test per specimen ------------------------------
+    TRES, hook = {}, (lambda n: None)
+    if tarsus:
+        from . import tarsus as TA
+
+        for n, r, err in pmap(TA.status_one, [(n, A, tarsus) for n in names if n in EV], TA.status_fail):
+            if err:
+                man[n]["tarsus_error"] = err
+            else:
+                TRES[n] = r
+
+        def hook(n):
+            return TA.advisory_hook(TRES.get(n)) if advisory else TA.seg_hook(TRES.get(n))
+
     # ---- pass 2: decisions (segments, bones, vertices, chains; STATUS's own specimen class) ---------------------------
+    if Ks.get("ROOT_VERIFY"):  # lever A1: what the recovery step recorded about the recovered coxa bases (the joint
+        for n, E in EV.items():  # product of this run; never stored in the evidence cache)
+            jf = ST.find_joint_file(joints_dir, n)
+            E["root_sockets"] = S.root_socket_evidence(json.load(open(jf))) if jf else {}
+    if Ks.get("LR_SIDE") == "shorter":  # lever A5: population prediction of every segment (the recovery step's prior)
+        from . import PRIORS
+
+        for n, E in EV.items():
+            E["seg_pop"] = S.segment_population(ST.find_joint_file(joints_dir, n), n, priors or PRIORS)
     dec0, bad_ev = {}, {}
     for n, E in EV.items():
         try:
-            dec0[n] = S.decide_one(E, Ks)
+            dec0[n] = S.decide_one(E, Ks, seg_hook=hook(n))
         except Exception as e:
             bad_ev[n] = f"{type(e).__name__}: {e} | {traceback.format_exc(limit=3)[-600:]}"
     for n, err in bad_ev.items():
@@ -368,12 +539,12 @@ def run(
     DEC, RAW = {}, {}
     for n, E in EV.items():
         try:
-            d = mandible_codes(S.decide_one(E, Ks, pop=pop.get(n)), E, S)
+            d = mandible_codes(S.decide_one(E, Ks, pop=pop.get(n), seg_hook=hook(n)), E, S)
             RAW[n] = d
             DEC[n] = dict(
                 name=n,
-                version=VERSION,
-                status_version=S.VERSION,
+                version=ver,
+                status_version=S.status_version(Ks),
                 BL=E["BL"],
                 jfile=E["jfile"],
                 waist_segments=E.get("waist_segments"),
@@ -385,9 +556,12 @@ def run(
                 part_reasons=d["part_reasons"],
                 vertex_status=d["vertex_status"].tolist(),
                 extra_flags=d["extra_flags"],
+                **({"honesty": d["honesty"]} if d.get("honesty") is not None else {}),
+                **({"base_overhang": d["base_overhang"]} if d.get("base_overhang") is not None else {}),
                 pop_z=pop.get(n),
                 trunk_cover=COV.get(n),
                 K=Ks,
+                **({"exploratory": expl} if expl else {}),
                 evidence_summary={
                     s: {
                         k: e.get(k)
@@ -408,6 +582,19 @@ def run(
                 },
                 inputs=dict(regs=regs, envelope=E["envelope"], limbs=E["limbs_dir"]),
             )
+            if "levers" in d:  # only with lever A1 / A5 switched on
+                DEC[n]["levers"] = d["levers"]
+            if "length_view" in d:  # lever A1, scope 'status': what the consumers of lengths use, from the FINAL part
+                lv = S.length_view(d["part_code"], d["length_view"]["segments_estimate"])  # codes (after the mandibles)
+                DEC[n]["length_view"] = dict(
+                    part_code=lv["part_code"].tolist(), segments_estimate=lv["segments_estimate"]
+                )
+            if tarsus and advisory:  # C1a: the verdicts as advice
+                DEC[n]["truncation_advisory"] = TA.advisory_block(TRES.get(n), tarsus.get("K"))
+            elif tarsus:  # lever C1
+                DEC[n]["tarsus"] = TA.status_block(
+                    d, E, TRES.get(n), Ks["JTOL_BL"], tarsus.get("unit"), tarsus.get("K")
+                )
             with open(os.path.join(out, "status", f"{n}_status.json"), "w") as f:
                 json.dump(S._jsonable(DEC[n]), f)
         except Exception as e:
@@ -435,7 +622,7 @@ def run(
                 dict(
                     name=n,
                     V_scan=V,
-                    vertex_status=DEC[n]["vertex_status"],
+                    vertex_status=_len_vs(DEC[n], S),
                     in_mean=DEC[n]["specimen"]["specimen_class"] != "do_not_use",
                 )
             )
@@ -443,8 +630,9 @@ def run(
             bundle, qa = FI.make_bundle(
                 items,
                 None if no_export else os.path.join(out, "export", "uc1_bundle.npz"),
-                version=VERSION,
+                version=ver,
                 population_path=population,
+                exploratory=expl,
             )
             FQ = {q["name"]: q for q in qa}
         except Exception as e:  # no bundle: no specimen of the batch can be model grade
@@ -460,15 +648,17 @@ def run(
             sp["reasons"] = list(sp.get("reasons") or []) + [
                 "error: " + str(man[n].get("post_error")).split(" | ")[0][:200]
             ]
+        sp_g, seg_g, code_g = _len_grade_inputs(DEC[n], sp)
         g = GR.decide(
-            sp,
-            DEC[n]["segments"],
-            DEC[n]["part_code"],
+            sp_g,
+            seg_g,
+            code_g,
             FQ.get(n),
             (POST.get(n) or {}).get("checks"),
             reginfo[n],
             Kg,
             seg_bones,
+            **({"seg_shape": TA.shape_segments(DEC[n]["segments"], TRES.get(n))} if (tarsus and not advisory) else {}),
         )
         sp["status_class"] = sp["specimen_class"]
         sp["specimen_class"] = g["specimen_class"]
@@ -529,6 +719,10 @@ def run(
             os.remove(mp)
     # ---- csv files --------------------------------------------------------------------------------------------------
     cols = MO.columns()
+    if tarsus and not advisory:  # lever C1's whole-tarsus columns come AFTER every existing column
+        cols = cols + TA.extra_columns()
+        for n in ordered:
+            TA.add_measures(POST[n]["row"], POST[n]["flags"], DEC[n].get("tarsus"))
     for fn, kind in (
         ("morphometrics.csv", "all"),
         ("morphometrics_flags.csv", "flags"),
@@ -557,6 +751,14 @@ def run(
                         for v in vals
                     ]
                 )
+    if advisory:  # C1a: one row per specimen and tested limb (a table of its own: the three tables keep their contract)
+        with open(os.path.join(out, "truncation_advisory.csv"), "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=TA.ADVISORY_COLUMNS)
+            w.writeheader()
+            for n in names:
+                if n in DEC and DEC[n].get("truncation_advisory"):
+                    for r in TA.advisory_rows(n, DEC[n]["specimen"]["specimen_class"], DEC[n]["truncation_advisory"]):
+                        w.writerow({k: ("" if v is None else v) for k, v in r.items()})
     # ---- fitter_3d stage file ---------------------------------------------------------------------------------------
     exp = {}
     if not no_export and ordered:
@@ -568,26 +770,18 @@ def run(
             z = np.load(sp_)
             rows.append({k: z[k] for k in z.files})
             labels.append(n)
-            D = DEC[n]
-            srows.append(
-                dict(
-                    vertex_status=D["vertex_status"],
-                    part_code=D["part_code"],
-                    part_status=D["part_status"],
-                    specimen_class=D["specimen"]["specimen_class"],
-                    params_source=POST[n].get("params_source"),
-                    provenance=dict(
-                        pipeline_version=VERSION,
-                        status_version=S.VERSION,
-                        jfile=D["jfile"],
-                        registration=reginfo[n].get("status"),
-                        lbs_energy_share=reginfo[n].get("lbs_energy_share"),
-                    ),
-                )
-            )
+            srows.append(_stage_srow(DEC[n], S, reginfo[n], POST[n].get("params_source"), ver, Ks, expl))
         if rows:
             exp["stage"] = X.write_stage(
-                rows, labels, srows, os.path.join(out, "export", "batch_0", "Stage_status.npz")
+                rows,
+                labels,
+                srows,
+                os.path.join(out, "export", "batch_0", "Stage_status.npz"),
+                **(
+                    {"status_version": S.status_version(Ks) + ("+exploratory" if expl else "")}
+                    if (S.levers_on(Ks) or expl)
+                    else {}
+                ),
             )
             exp["stage"]["n"] = len(rows)
         if bundle is not None:
@@ -596,6 +790,9 @@ def run(
                 filled_median=float(np.median([FQ[n]["n_filled"] for n in ordered])),
                 specimens_with_abnormal_edge=int(sum(FQ[n]["n_abnormal_gt10"] > 0 for n in ordered)),
             )
+    # ---- lever UT: OUT/export_untwist/ (nothing above depends on it) -----------------------------------------------------
+    if untwist and not no_export and ordered and bundle is not None:
+        _write_untwist(out, ordered, items, DEC, FI, population, man, ver, expl)
     # ---- overlays ---------------------------------------------------------------------------------------------------
     if not no_overlay:
         ov = pmap(_overlay_one, [(n, A, os.path.join(out, "status", f"{n}_status.json")) for n in DEC], _overlay_fail)
@@ -616,9 +813,17 @@ def run(
             return f"{v:.{nd}g}"
         return v
 
+    summary_cols = list(SUMMARY_COLS)
+    if tarsus and not advisory:  # appended columns of lever C1
+        summary_cols += ["legs_measurable_units", "n_truncation_flags", "n_tarsus_units_split_estimated"]
+        summary_cols += ["n_tarsus_units_tip_lever"]
+    if advisory:  # C1a: one column per limb (flag / pass / untestable)
+        summary_cols += [f"trunc_adv_{L}" for L in TA.LIMBS]
+    if expl:  # the stamp of every option: the LAST column
+        summary_cols += ["exploratory"]
     with open(os.path.join(out, "summary.csv"), "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(SUMMARY_COLS)
+        w.writerow(summary_cols)
         for n in names:
             m = man[n]
             ri = reginfo[n]
@@ -727,15 +932,28 @@ def run(
                 seconds_status=tsec.get(n),
                 error="; ".join(err)[:400],
             )
-            w.writerow([f(row.get(c)) for c in SUMMARY_COLS])
+            if tarsus and n in DEC and DEC[n].get("tarsus"):
+                tb = DEC[n]["tarsus"]
+                row.update(
+                    legs_measurable_units=tb["legs_measurable_units"],
+                    n_truncation_flags=tb["n_truncation_flags"],
+                    n_tarsus_units_split_estimated=tb["n_units_split_estimated"],
+                    n_tarsus_units_tip_lever=tb.get("n_units_tip_lever"),
+                )
+            if advisory and n in DEC and DEC[n].get("truncation_advisory"):
+                tr = DEC[n]["truncation_advisory"]["truncation"]
+                row.update({f"trunc_adv_{L}": v["verdict"] for L, v in tr.items()})
+            if expl:
+                row["exploratory"] = ver
+            w.writerow([f(row.get(c)) for c in summary_cols])
     if manifest is None:  # called on its own: the manifest is written here (antscan_registration.run writes its own)
         with open(os.path.join(out, "manifest.jsonl"), "w") as fh:
             for n in names:
                 fh.write(json.dumps(man[n], default=ST._js) + "\n")
     cls = [DEC[n]["specimen"]["specimen_class"] if n in DEC else "do_not_use" for n in names]
     summ = dict(
-        version=VERSION,
-        status_version=S.VERSION,
+        version=ver,
+        status_version=S.status_version(Ks),
         n=len(names),
         n_evidence=len(EV),
         n_decided=len(DEC),
@@ -759,6 +977,44 @@ def run(
         ),
         seconds=time.time() - t00,
     )
+    if levers:  # the levers of this status (absent with none)
+        summ["levers"] = list(levers)
+    if expl:  # the one record of every option
+        summ["exploratory"] = expl
+    if advisory:
+        TB = {n: DEC[n]["truncation_advisory"] for n in DEC if DEC[n].get("truncation_advisory")}
+        summ["truncation_advisory"] = dict(
+            version=TA.VERSION,
+            K=dict(TA.K_TARSUS, **(tarsus.get("K") or {})),
+            states=tarsus.get("states"),
+            n_specimens=len(TB),
+            n_limbs_tested=int(sum(sum(1 for v in b["truncation"].values() if v["testable"]) for b in TB.values())),
+            n_flags=int(sum(b["n_flags"] for b in TB.values())),
+            n_would_review=int(sum(b["n_would_review"] for b in TB.values())),
+            n_specimens_with_flag=int(sum(1 for b in TB.values() if b["n_flags"])),
+        )
+    if tarsus and not advisory:
+        tbs = [DEC[n]["tarsus"] for n in DEC if DEC[n].get("tarsus")]
+        summ["lever_C_tarsus"] = dict(
+            version=TA.VERSION,
+            truncation_test=True,
+            tarsus_unit=False,
+            K=dict(TA.K_TARSUS, **(tarsus.get("K") or {})),
+            states=tarsus.get("states"),
+            n_truncation_flags=int(sum(b["n_truncation_flags"] for b in tbs)),
+            n_units_split_estimated=int(sum(b["n_units_split_estimated"] for b in tbs)),
+            n_units_tip_lever=int(sum(b.get("n_units_tip_lever", 0) for b in tbs)),
+            chains_measurable_units=int(sum(b["chains_measurable_units"] for b in tbs)),
+        )
+    if expl:  # the sidecar that marks the whole tree (morphometrics*.csv cannot carry a column)
+        with open(os.path.join(out, "EXPLORATORY.json"), "w") as fh:
+            files = (
+                "every file of this tree (status/, routes/, morphometrics*.csv, summary.csv, export/uc1_bundle*.npz, "
+            )
+            files += "export/batch_0/Stage_status.npz) comes from this run" + (
+                "; export_untwist/ too" if untwist else ""
+            )
+            json.dump(dict(expl, files=files), fh, indent=1)
     with open(os.path.join(out, "summary.json"), "w") as fh:
         json.dump(S._jsonable(summ), fh, indent=1)
     print(

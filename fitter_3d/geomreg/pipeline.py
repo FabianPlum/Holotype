@@ -92,7 +92,7 @@ def register_specimen(
 def _register_specimen(name, env_path, jfile, limb_dir, kind, conf_min, opts, device, model_pkl, refit, scan, info, t0):
     from . import surface
 
-    tpl = template(model_pkl)
+    tpl = template(model_pkl, limb_base_marker=(opts or {}).get("limb_base_marker"))  # option: limb-base marker rows
     sp = SP.Specimen(name, env_path, jfile, limb_dir=limb_dir, conf_min=conf_min, kind=kind, scan=scan, tpl=tpl)
     info["product_flags"] = sp.flags
     info["t_load"] = time.time() - t0
@@ -101,6 +101,9 @@ def _register_specimen(name, env_path, jfile, limb_dir, kind, conf_min, opts, de
     t1 = time.time()
     sto = dict((opts or {}).get("start") or {})
     use_tips = sto.pop("tips", True)  # ablation switch: mandible tips from the limb product
+    clip_t = surface.check_trunk_clip((opts or {}).get("start_trunk_clip"))  # option: waist / gaster limits
+    if clip_t is not None:
+        sto.setdefault("scale_clip_trunk", clip_t)
     st = native.closed_form_start(
         tpl,
         sp.P,
@@ -194,6 +197,8 @@ def _register_specimen(name, env_path, jfile, limb_dir, kind, conf_min, opts, de
         start_psi=st.psi.astype(np.float32),
         **{f"diag_{k}": v.astype(np.float32) for k, v in res["bone_diag"].items()},
     )
+    if tpl.limb_base_marker:  # option limb_base_marker: the marker rule the registration was made with (off: no key)
+        arrays["limb_base_marker"] = np.array(tpl.limb_base_marker)
     info.update(
         status=status, seconds=time.time() - t0, um_per_model_unit=um, status_counts=res["info"]["status_counts"]
     )

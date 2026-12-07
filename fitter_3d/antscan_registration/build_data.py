@@ -27,7 +27,7 @@ import os
 
 import numpy as np
 
-from fitter_3d.antscan_registration import VERSION, read_names, setup
+from fitter_3d.antscan_registration import BASE_VERSION as VERSION, read_names, setup  # the shipped file names 1.1
 
 
 def build_priors(names, joints_dir, out):

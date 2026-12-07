@@ -1,0 +1,264 @@
+{
+ "what": "truth-free reference of the E_honesty status checks (rs/honesty.py)",
+ "version": "honesty-0.3",
+ "source_run": "/media/fabi/Data/antscan_reg3_cache/pipeline/final/prod103_k4",
+ "n_specimens": 82,
+ "names_sha1": "a5687dccc46782b560171171852f0b9df404b547",
+ "length": "arc",
+ "e1_off_bl": 0.021880821924419636,
+ "e1_rule": "2 x p99.5 of the joint method's own usable limb joints' distance to their centreline",
+ "e1_tip_bl": 0.021880821924419636,
+ "e1_tip_rule": "the E1 distance (derived over the joint method's joints including those beyond the tip end of path lines); recovered joints beyond the tip are not judged",
+ "tip_beyond": {
+  "n": 25,
+  "max": 0.009028151987620884,
+  "p50": 0.0033834084736281446,
+  "what": "joint-method joints beyond the tip end of a trusted path line that bound a measurable segment: distance from the traced tip (share of BL)"
+ },
+ "e2_on_bl": 0.021880821924419636,
+ "e2_on_rule": "E2's marker-on-the-line gate: the E1 distance, fixed (not moved by E1_OFF_BL)",
+ "e2_tol_bl": 0.021880821924419636,
+ "e2_tol_rule": "the E1 distance: the same tolerance along the limb as across it",
+ "e2_z": 3.0,
+ "e2_z_rule": "three robust standard deviations of the population split",
+ "e2_feat_bl": 0.010940410962209818,
+ "e2_feat_rule": "half the tolerance",
+ "e2_a_end_bl": 0.03,
+ "e2_a_end_rule": "the window of the recovery's radius-minimum detector (limbrec.chainfit.features)",
+ "e2_a_corrob": true,
+ "e2_a_corrob_rule": "the articulation test needs the joint's split to lean off by half the tolerance",
+ "feature_rate": {
+  "an_2": {
+   "rate": 1.0,
+   "n": 134
+  },
+  "leg1_fe": {
+   "rate": 0.9864864864864865,
+   "n": 148
+  },
+  "leg1_ta": {
+   "rate": 0.6434108527131783,
+   "n": 129
+  },
+  "leg1_ti": {
+   "rate": 0.7552447552447552,
+   "n": 143
+  },
+  "leg1_tr": {
+   "rate": 0.9121621621621622,
+   "n": 148
+  },
+  "leg2_fe": {
+   "rate": 0.9859154929577465,
+   "n": 142
+  },
+  "leg2_ta": {
+   "rate": 0.9242424242424242,
+   "n": 132
+  },
+  "leg2_ti": {
+   "rate": 0.5642857142857143,
+   "n": 140
+  },
+  "leg2_tr": {
+   "rate": 1.0,
+   "n": 143
+  },
+  "leg3_fe": {
+   "rate": 0.9731543624161074,
+   "n": 149
+  },
+  "leg3_ta": {
+   "rate": 0.9140625,
+   "n": 128
+  },
+  "leg3_ti": {
+   "rate": 0.5486111111111112,
+   "n": 144
+  },
+  "leg3_tr": {
+   "rate": 1.0,
+   "n": 148
+  }
+ },
+ "feature_keys": [
+  "an_2",
+  "leg1_fe",
+  "leg2_fe",
+  "leg2_tr",
+  "leg3_fe",
+  "leg3_tr"
+ ],
+ "feature_rule": "joint types with an articulation feature within e2_feat_bl at >= 0.95 of their joints (n >= 30) on the scans of this reference",
+ "tip_gap": {
+  "an_3": {
+   "p50": 0.004882179990995761,
+   "p99": 0.006608500341787162,
+   "max": 0.0068263073559941745,
+   "n": 125,
+   "beyond_tol": 0
+  },
+  "leg1_pt": {
+   "p50": 0.002932798439484727,
+   "p99": 0.007071229593825342,
+   "max": 0.010422730367334496,
+   "n": 117,
+   "beyond_tol": 0
+  },
+  "leg2_pt": {
+   "p50": 0.0032119042916908093,
+   "p99": 0.010231124105025621,
+   "max": 0.028252434948526774,
+   "n": 120,
+   "beyond_tol": 1
+  },
+  "leg3_pt": {
+   "p50": 0.002607612066569217,
+   "p99": 0.011546377625114835,
+   "max": 0.014278499490285108,
+   "n": 105,
+   "beyond_tol": 0
+  }
+ },
+ "n_e1_joints": 2760,
+ "splits": {
+  "an_2": {
+   "t_median": 0.40154564685273963,
+   "t_sd": 0.02499172008306094,
+   "n": 110
+  },
+  "leg1_co": {
+   "t_median": 0.22169620878150503,
+   "t_sd": 0.04129802071995846,
+   "n": 113
+  },
+  "leg1_fe": {
+   "t_median": 0.6002207002572677,
+   "t_sd": 0.017047751511928052,
+   "n": 142
+  },
+  "leg1_pt": {
+   "t_median": 0.26359701855880513,
+   "t_sd": 0.025816862976141705,
+   "n": 116
+  },
+  "leg1_ta": {
+   "t_median": 0.5356201761140325,
+   "t_sd": 0.0313501480551487,
+   "n": 116
+  },
+  "leg1_ti": {
+   "t_median": 0.5797143414741026,
+   "t_sd": 0.0179377962284238,
+   "n": 126
+  },
+  "leg1_tr": {
+   "t_median": 0.3156288403960741,
+   "t_sd": 0.04944064447038822,
+   "n": 115
+  },
+  "leg2_co": {
+   "t_median": 0.18052199810641015,
+   "t_sd": 0.02371162912783318,
+   "n": 121
+  },
+  "leg2_fe": {
+   "t_median": 0.5994304015328122,
+   "t_sd": 0.023910089075314642,
+   "n": 137
+  },
+  "leg2_pt": {
+   "t_median": 0.3113813600643834,
+   "t_sd": 0.03560693898798771,
+   "n": 121
+  },
+  "leg2_ta": {
+   "t_median": 0.4719710455233748,
+   "t_sd": 0.04903641258059896,
+   "n": 121
+  },
+  "leg2_ti": {
+   "t_median": 0.5897897385983747,
+   "t_sd": 0.039146059483192844,
+   "n": 131
+  },
+  "leg2_tr": {
+   "t_median": 0.26518461000735755,
+   "t_sd": 0.028600251371087133,
+   "n": 123
+  },
+  "leg3_co": {
+   "t_median": 0.18164751013873393,
+   "t_sd": 0.02953658808796146,
+   "n": 125
+  },
+  "leg3_fe": {
+   "t_median": 0.5807146503863996,
+   "t_sd": 0.018014963848417047,
+   "n": 142
+  },
+  "leg3_pt": {
+   "t_median": 0.29580086941442213,
+   "t_sd": 0.03522074238653203,
+   "n": 105
+  },
+  "leg3_ta": {
+   "t_median": 0.5152658165807434,
+   "t_sd": 0.046659863775415325,
+   "n": 105
+  },
+  "leg3_ti": {
+   "t_median": 0.5535322925978153,
+   "t_sd": 0.03780224622604994,
+   "n": 128
+  },
+  "leg3_tr": {
+   "t_median": 0.27803653781331084,
+   "t_sd": 0.03786309196407083,
+   "n": 126
+  }
+ },
+ "mirror_sd": {
+  "an_2": 0.007111243777939185,
+  "leg1_co": 0.007658420959049209,
+  "leg1_fe": 0.003300385113335998,
+  "leg1_pt": 0.004928484414380913,
+  "leg1_ta": 0.002770118712419,
+  "leg1_ti": 0.0032766004950317193,
+  "leg1_tr": 0.006556991123845934,
+  "leg2_co": 0.004693268593494715,
+  "leg2_fe": 0.00261927009575347,
+  "leg2_pt": 0.0058980082666248695,
+  "leg2_ta": 0.004309117763293765,
+  "leg2_ti": 0.0021530814776337644,
+  "leg2_tr": 0.004019227699153969,
+  "leg3_co": 0.006855993503984962,
+  "leg3_fe": 0.002236743975103482,
+  "leg3_pt": 0.008219521132227216,
+  "leg3_ta": 0.004110655705411707,
+  "leg3_ti": 0.0026943015931486392,
+  "leg3_tr": 0.006287406073865883,
+  "_all": 0.00395661467398654
+ },
+ "mirror_n": {
+  "leg1_co": 43,
+  "leg1_tr": 45,
+  "leg1_fe": 66,
+  "leg1_ti": 53,
+  "leg1_ta": 48,
+  "leg1_pt": 48,
+  "leg2_co": 52,
+  "leg2_tr": 52,
+  "leg2_fe": 64,
+  "leg2_ti": 58,
+  "leg2_ta": 50,
+  "leg2_pt": 50,
+  "leg3_co": 53,
+  "leg3_tr": 53,
+  "leg3_fe": 64,
+  "leg3_ti": 55,
+  "an_2": 45,
+  "leg3_ta": 38,
+  "leg3_pt": 38
+ }
+}

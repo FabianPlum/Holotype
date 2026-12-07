@@ -131,6 +131,9 @@ def read_registration(src, name, fmt="auto", jfile=None):
     out["src_format"] = fmt
     if fmt == "route":
         z = np.load(os.path.join(src, f"{name}.npz"), allow_pickle=True)
+        from fitter_3d.antscan_registration.parts import partconf
+
+        partconf.check_marker_rule(z, f"{name} ({src})")  # option limb_base_marker: read with the rule it was made with
         out["V"] = _first(z, ("V_final", "V", "V_scan", "verts"))
         out["V_pre"] = np.asarray(z["V_pre"], float) if "V_pre" in z.files else None
         # the registration's own codes: `geom_*` in the pipeline's registration/<name>.npz (so that they cannot be

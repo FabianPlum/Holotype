@@ -43,6 +43,9 @@ RING_OFFSET_BL = 0.01
 MX = np.array([1.0, -1.0, 1.0])
 FILL_CODES = (3, 4, 5, 6, 7)
 POPULATION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "rest_population.json")
+# untwist-0.2 only (lever UT): the same reference rebuilt with the untwist unposing from the same 78 scans; fill source
+# of population-filled parts in the twist-free bundle
+POPULATION_UNTWIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "rest_population_untwist.json")
 _S = {}
 _P = {}
 
@@ -301,12 +304,27 @@ def make_bundle(
     version="",
     use_population=True,
     population_path=None,
+    exploratory=None,
+    untwist=False,
+    untwist_population_path=None,
 ):
     """items: list of dict(name, V_scan (nV, 3) um, vertex_status (nV,) codes[, in_mean bool]). Returns (bundle dict,
     per-specimen QA). Writes the add-on bundle when out_path is given (verts, labels; the other keys are ignored by the
     add-on). With the population reference (the default) every row depends on its own specimen only. Without it
     (use_population False or population_path 'none') the mean a part is filled from and the reference of the ratio
-    gate are the batch's own; specimens with in_mean False (do_not_use) then do not enter them."""
+    gate are the batch's own; specimens with in_mean False (do_not_use) then do not enter them.
+    exploratory: the record of the options of the run (levers.record), stored as the bundle key `exploratory` and in the
+    summary json; None (all options off) writes nothing.
+    untwist (untwist-0.2, lever UT, off by default): False, True (the bone types uc1_unpose.UNTWIST_TYPES) or a tuple of
+    bone types. Every DECISION is the one made without the option on UC1's unposing: which vertices are kept, gated by
+    the length gate, stuck, filled and from which source (vertex_status, valid, measurable, filled, gated, stuck are
+    identical). Only the POSITIONS come from the untwist unposing (uc1_unpose.untwist_rotations: swing-only rotation
+    relative to the parent for the covered bones): kept vertices, mirror parts (the specimen's own untwist rest mesh)
+    and population-filled parts, whose source is then the untwist population reference (untwist_population_path;
+    default: POPULATION_UNTWIST when population_path is the shipped one, the batch's own untwist mean with 'none', else
+    the given file). fallback, um_per_model_unit, roundtrip and the edge QA describe the untwist mesh (edges against the
+    untwist reference's medians); n_stuck_untwist_unfixed counts vertices that would stick out under the untwist
+    unposing but are not stuck without the option."""
     from fitter_3d.antscan_registration.parts import uc1_unpose as U
 
     t = U.template()
@@ -315,11 +333,27 @@ def make_bundle(
     if pop is not None and (len(pop["mean"]) != t.nV or len(pop["edge_med"]) != len(S["E"])):
         raise ValueError("the population reference does not belong to this model (vertex or edge count differs)")
     rows = []
+    ub = None
+    if untwist:  # untwist-0.2 (lever UT)
+        ub = U.untwist_bones(t) if untwist is True else U.untwist_bones(t, tuple(untwist))
+        if untwist_population_path is None:
+            untwist_population_path = POPULATION_UNTWIST if population_path is None else population_path
+        fill_pop = population(untwist_population_path) if use_population else None
+        if use_population and pop is not None and fill_pop is None:
+            raise ValueError(f"untwist: no untwist population reference at {untwist_population_path}")
+        if fill_pop is not None and (len(fill_pop["mean"]) != t.nV or len(fill_pop["edge_med"]) != len(S["E"])):
+            raise ValueError("the untwist population reference does not belong to this model")
+        rows_u = []
+    else:
+        fill_pop = pop
     for it in items:
         vs = np.asarray(it["vertex_status"], int)
         r = U.unpose(it["V_scan"], np.isin(vs, (0, 1, 2, 3, 7)), t=t)
         r["name"], r["vs"] = it["name"], vs
         rows.append(r)
+        if ub:
+            ru = U.unpose(it["V_scan"], np.isin(vs, (0, 1, 2, 3, 7)), t=t, untwist=ub)
+            rows_u.append({k: ru[k] for k in ("V_rest", "fallback", "s", "roundtrip_max_um")})
     n = len(rows)
     in_mean = np.array([bool(it.get("in_mean", True)) for it in items])
     V0 = np.stack([r["V_rest"] for r in rows])
@@ -339,11 +373,11 @@ def make_bundle(
             [[bool(okm[i, S["verts"][j]].all()) if len(S["verts"][j]) else True for j in range(t.nJ)] for i in range(n)]
         )
 
-    def run_fill(okm):
+    def run_fill(okm, src=pop):
         if fill == "absolute":
             return _absolute_fill(t, V0, okm) + ([{} for _ in range(n)],)
-        if pop is not None:  # the population mean: the same for every batch
-            mean, cnt = pop["mean"], pop["mean_n"]
+        if src is not None:  # the population mean: the same for every batch
+            mean, cnt = src["mean"], src["mean_n"]
         else:
             okk = okm & ~stuck & in_mean[:, None]
             w = okk[:, :, None].astype(float)
@@ -377,11 +411,23 @@ def make_bundle(
                 gated[i] |= msk & okv[i]
                 okv[i] &= ~msk
             V, kind, infos = run_fill(okv)
+    if ub:  # untwist-0.2: the decisions made above (okv, stuck, gated) on the untwist positions
+        kind_11 = kind
+        V0 = np.stack([r["V_rest"] for r in rows_u])  # run_fill reads V0 when it is called
+        fb = np.stack([r["fallback"] for r in rows_u])
+        stuck_u = np.zeros_like(stuck)
+        if fill == "attached" and ring_offset_bl:
+            for i in range(n):
+                stuck_u[i] = (ring_offset_excess(t, V0[i]) > thr) & ok0[i] & fb[i]
+        V, kind, infos = run_fill(okv, fill_pop)
+        if not np.array_equal(kind, kind_11):
+            raise AssertionError("untwist: the fill decisions differ from those without the option")
+        rows = [dict(r, **{k: ru[k] for k in ("s", "roundtrip_max_um")}) for r, ru in zip(rows, rows_u)]
     status = np.stack([r["vs"] for r in rows]).astype(np.int8)
     status = np.where(kind > 0, kind, status).astype(np.int8)
     E = S["E"]
-    if pop is not None:
-        ref, ref_name = np.asarray(pop["edge_med"], float), "population"
+    if fill_pop is not None:
+        ref, ref_name = np.asarray(fill_pop["edge_med"], float), "population"
     elif n >= 20:
         ref, ref_name = np.median(np.linalg.norm(V[:, E[:, 0]] - V[:, E[:, 1]], axis=2), axis=0), "batch median"
     else:
@@ -405,6 +451,8 @@ def make_bundle(
             bridged=infos[i].get("bridged", []),
             edge_reference=ref_name,
         )
+        if ub:
+            q["n_stuck_untwist_unfixed"] = int((stuck_u[i] & ~stuck[i]).sum())
         qa.append(q)
     bundle = dict(
         verts=V.astype(np.float32),
@@ -421,13 +469,27 @@ def make_bundle(
         roundtrip_max_um=np.array([r["roundtrip_max_um"] for r in rows]),
         convention=U.CONVENTION,
         fill=f"{fill}: codes {list(fill_codes)} filled bone by bone (mirror part, else "
-        f"{'population mean' if pop is not None else 'bundle mean'}), attached at the seam ring; bridge cap "
+        f"{'population mean' if fill_pop is not None else 'bundle mean'}), attached at the seam ring; bridge cap "
         f"{BRIDGE_CAP}, ring offset {ring_offset_bl} BL, ratio gate {ratio_gate} against the "
         f"{'population mean' if pop is not None else 'bundle mean'}"
         if fill == "attached"
         else f"absolute mirror_mean of codes {list(fill_codes)}; ratio_gate {ratio_gate}",
         version=version,
     )
+    if ub:  # untwist-0.2: the rule is named in the file
+        types = sorted({t.names[j].split("_")[2] if t.names[j].startswith("l_") else t.names[j][:4] for j in ub})
+        bundle["convention"] = (
+            U.CONVENTION + f"; {U.UNTWIST_VERSION} (EXPLORATORY): bone types {types} swing-only relative to the parent "
+            "(twist about the bone's rest axis := 0), leaf children follow rigidly; every fill / gate / stuck decision is "
+            "the one made without the option; population-filled parts from the untwist population reference"
+        )
+        bundle["fill"] = (
+            str(bundle["fill"]) + f"; untwist population reference {os.path.basename(str(untwist_population_path))}"
+        )
+        bundle["untwist_version"] = np.array(U.UNTWIST_VERSION)
+        bundle["untwist_bones"] = np.array([t.names[j] for j in ub])
+    if exploratory:
+        bundle["exploratory"] = np.array(json.dumps(exploratory, sort_keys=True))
     if out_path:
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         if not np.isfinite(bundle["verts"]).all():
@@ -453,6 +515,17 @@ def make_bundle(
             template_extent=float(np.ptp(t.V0, 0).max()),
             per_specimen=qa,
         )
+        if ub:
+            summ["untwist"] = dict(
+                version=U.UNTWIST_VERSION,
+                bones=[t.names[j] for j in ub],
+                exploratory=True,
+                decisions="those made without the option (vertex_status, valid, measurable, filled, gated, stuck)",
+                population_fill=str(untwist_population_path),
+                stuck_untwist_unfixed=int(sum(q["n_stuck_untwist_unfixed"] for q in qa)),
+            )
+        if exploratory:
+            summ = dict(version=version, exploratory=exploratory, **summ)
         with open(os.path.splitext(out_path)[0] + ".json", "w") as f:
             json.dump(summ, f, indent=1)
     return bundle, qa

@@ -170,8 +170,9 @@ def stage_row_default(V_scan, jfile, envelope_V):
     return row, "defaults (no native parameters given: zero pose, mean betas; deform_verts carries the registration)"
 
 
-def write_stage(rows, labels, status_rows, out_path, stage_name="Stage_status"):
-    """rows: list of dicts (stage_row_*); status_rows: list of dicts with status / provenance per specimen."""
+def write_stage(rows, labels, status_rows, out_path, stage_name="Stage_status", status_version=None):
+    """rows: list of dicts (stage_row_*); status_rows: list of dicts with status / provenance per specimen;
+    status_version: the status version string to record (default VERSION; an option of the run adds a suffix)."""
     out = {}
     for k in SAVE_KEYS:
         if all(k in r for r in rows):
@@ -199,7 +200,7 @@ def write_stage(rows, labels, status_rows, out_path, stage_name="Stage_status"):
             "recovered_estimated",
         ]
     )
-    out["status_version"] = np.array(VERSION)
+    out["status_version"] = np.array(status_version or VERSION)
     out["status_provenance"] = np.array([json.dumps(s.get("provenance", {})) for s in status_rows])
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     np.savez(out_path, **out)

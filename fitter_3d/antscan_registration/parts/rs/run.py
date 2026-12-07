@@ -78,14 +78,22 @@ def _post_one(args):
         reg = rio.read_registration(a["regs"], name, a["reg_format"], jfile=jf)
         V = reg["V"]
         vs = np.asarray(D["vertex_status"], int)
-        code = np.asarray(D["part_code"], int)
+        code = np.asarray((D.get("length_view") or {}).get("part_code", D["part_code"]), int)  # lever A1 scope
+        # 'status' (absent with every lever off): a promoted coxa stays an estimate in the morphometrics flags
         env = rio.envelope(a["env_tmpl"], name)
         Vs, Fs = geom.load_mesh(env)
         BL = D["BL"]
         obs, dsc = MO.observed_vertices(V, Vs, Fs, BL)
         u = U.unpose(V, np.isin(vs, S.REGISTERED))
         row, flags, detail = MO.measure(
-            V, code, obs, u, D.get("waist_segments"), D["specimen"]["specimen_class"], xsec=not a.get("no_xsec")
+            V,
+            code,
+            obs,
+            u,
+            D.get("waist_segments"),
+            D["specimen"]["specimen_class"],
+            xsec=not a.get("no_xsec"),
+            um_flag=a.get("um_flag", "tree"),  # lever UM
         )
         res = dict(
             name=name,

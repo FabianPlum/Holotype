@@ -1,4 +1,5 @@
-"""OmniAnt25 template access for SKEL-REG (numpy only; no import of the rest of the repository).
+"""OmniAnt25 template access for SKEL-REG (numpy only; the rest of the repository is imported only for the registration
+option limb_base_marker, whose rule lives in fitter_3d.geomreg.model).
 
 Sources: field layout of the pkl and the LBS convention were read from
 smal_model/smal_torch.py (SMAL.__call__) and custom_processing/omniant_synthetic.py (load_model: weight rows
@@ -38,8 +39,9 @@ TUBE_GROUPS = ["scape", "funiculus", "coxa", "femur", "tibia", "basitarsus", "ta
 
 
 class Template:
-    def __init__(self, path=None):
+    def __init__(self, path=None, limb_base_marker=None):
         path = path or partconf.model()
+        self.limb_base_marker = limb_base_marker or None  # registration option (geomreg.model.LIMB_BASE_RULES)
         dd = pickle.load(open(path, "rb"), encoding="latin1")
         self.path = path
         self.names = list(dd["J_names"])
@@ -130,6 +132,11 @@ class Template:
         M[i4] = (1 - f) * M[i3] + f * M[i5]
         self.gaster_fraction = f
         M[0] = M[self.idx["b_h"]]
+        if self.limb_base_marker:  # option limb_base_marker: the registration core's rule (geomreg.model)
+            from fitter_3d.geomreg.model import limb_base_rows
+
+            for j, row in limb_base_rows(self, self.limb_base_marker).items():
+                M[j] = row
         self._Mreg = M
         return M
 
@@ -143,8 +150,8 @@ class Template:
 
 
 @functools.lru_cache(maxsize=4)
-def _template(kind, path):
-    t = Template(path)
+def _template(kind, path, limb_base_marker=None):
+    t = Template(path, limb_base_marker)
     t.kind = kind
     t.J0_pivot = t.J0.copy()
     if kind == "medial":
@@ -157,8 +164,12 @@ def _template(kind, path):
 def template(kind=None):
     """The template of the model file set for the pipeline. `kind` (default JOINT_KIND) says what the input joints are:
     "pivot" = model pivots (bone heads; oracle joints, round-3 proposals), "medial" = articulation points on the
-    scan's medial axis (annotated truth, round-6 proposals)."""
-    return _template(kind or JOINT_KIND, partconf.model())
+    scan's medial axis (annotated truth, round-6 proposals). The limb-base marker rows follow the registration option
+    limb_base_marker of the pipeline (partconf.LIMB_BASE_MARKER; None = the skin-weight rings)."""
+    rule = partconf.LIMB_BASE_MARKER or None
+    if rule is None:
+        return _template(kind or JOINT_KIND, partconf.model())
+    return _template(kind or JOINT_KIND, partconf.model(), rule)
 
 
 def rodrigues(theta):

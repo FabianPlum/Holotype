@@ -81,6 +81,8 @@ def states_match(d, states):
         x = js.get(j)
         if x is None or not (det or {}).get("ens"):
             continue
+        if det["ens"].get("pooled"):  # the joint method's neck pooling (option): not one state's position by design
+            continue
         P = [s.get("joints_scan", {}).get(j) for s in states]
         P = np.array([p for p in P if p is not None and np.all(np.isfinite(p))], float)
         n += 1

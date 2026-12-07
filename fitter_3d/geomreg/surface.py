@@ -103,6 +103,11 @@ OPTS = dict(
     gaster_tube=True,
     tube_radial=True,
     tube_coxa=False,
+    tube_root_pose=False,  # option: geometry of a warped limb root from the limb's own bone maps (tubes.chain_pose)
+    limb_base_marker=False,  # option: marker rows of the limb bases by a rule of geomreg.model.LIMB_BASE_RULES
+    # option (None = off): a leg's tip joint is also a tube-warp anchor when it lies within this x BL of its centreline
+    # and projects within this x BL of the centreline's free end (tubes.usable_joints); tried 0.02
+    tube_tip_tol_bl=None,
     per_bone=4,
     rigid_unsupported=True,
     depenetrate=True,
@@ -142,6 +147,36 @@ OPTS = dict(
     w_bend=1.0,
     w_tan=0.05,
     w_fold=50.0,
+    # options of the fine stage for the TRUNK parts (bones b_*: mesosoma, head, waist, gaster; with f_reach_coxa also
+    # the coxae), all off by default. The template has no petiole node, scale or bulky coxa: on real workers that
+    # surface lies 2-5 % BL outside the coarse result, beyond the fine gates (f_gate 1.5 -> 0.8 % BL), and inside the gate
+    # its pull is cut by the robust weights, whose scale sits at its floor (2 x robust_min = 0.3 % BL)
+    f_reach_gate=None,  # (start, end) x BL: correspondence gate of the trunk parts' vertices is at least this
+    f_reach_robust=None,  # x BL: robust-scale floor of the pairs of the trunk parts' vertices (both directions)
+    f_reach_coxa=False,  # the coxae count as trunk parts for the two options above
+    f_reach_dir="both",  # "both": f_reach_gate in both directions; "s2t": scan -> template only
+    # which scan labels a pair that only the reach gate admits may have: "compatible" (the ordinary compatibility: the
+    # vertex's bone and the bones joined to it) or "own" (the vertex's own bone or unlabelled: a mesosoma vertex does
+    # not reach onto coxa surface, a head vertex not onto mandible or scape surface)
+    f_reach_labels="compatible",
+    # (INTEG-3) no reach for the vertices that lie within the reach gate's start (f_reach_gate[0] x BL, in the coarse
+    # result) of an UNSUPPORTED TRUNK part (bones b_* without usable joints: placed rigidly, often off its scan surface).
+    # That part's scan surface is unexplained, and its supported neighbour would take it: a head without usable joints,
+    # 6.7 % BL off its scan, pulled the mesosoma 2-5 % BL forward (neck marker 0.28 -> 2.15 % BL off the annotation).
+    # A part reaches its own missing bulk, not a neighbour's surface. Unsupported coxae do not count: excluding their
+    # neighbours (within 6 % BL: whole neighbouring coxae) gave back most of REACH's coxa coverage on the scans with one.
+    f_reach_unsup=False,
+    # (RC2) option (None = off): (lo, hi) validity limits of the closed-form start's length ratio for the TRUNK-AXIS
+    # chain bones (waist and gaster, b_a_*), in place of native.OPTS scale_clip (0.25, 4.0); passed to the start as
+    # `scale_clip_trunk` by geomreg.pipeline (an explicit start option of that name wins). Outside the limits a bone
+    # is set at the ORDINARY limit and is NOT joint-supported: rigid, unregistered. The first waist bone reaches 4 with
+    # correct joints (median 1.7, p95 3.0 on the AntScan set), so a 5 % smaller root scale (the root similarity moves
+    # with the limb-base marker rule: its landmarks are the six coxa markers, neck and waist) turned a model-grade
+    # specimen's waist (ratio 3.87 -> 4.09) into an unregistered rigid block on the gaster. Tried: (0.125, 5.0). On
+    # 916 production scans the first waist bone of 4 specimens with confident waist joints (0.86-0.88) lies at
+    # 4.0-4.7; the 6 at 5.3-6.7 have a waist joint at confidence 0.31-0.37 (misplaced: they stay refused); the second
+    # waist bone of 10 lies at 0.19-0.25 (one-segmented waists), none below
+    start_trunk_clip=None,
     fold_cos=0.3,
     fold_area=0.3,
     f_p2p=0.0,
@@ -171,6 +206,23 @@ OPTS = dict(
 )
 
 
+# options added after geom-1.1 (the registration of regpipe-1.1). The registration log records such an option only when
+# it differs from its default, so that a run with every option off writes the log of regpipe-1.1. The registration-core
+# options of a later version (e.g. the REACH fixes) are added to OPTS with their default off and listed here.
+NEW_OPTS = (
+    "tube_root_pose",
+    "tube_tip_tol_bl",
+    "f_reach_gate",
+    "f_reach_robust",
+    "f_reach_coxa",
+    "f_reach_dir",
+    "f_reach_labels",
+    "f_reach_unsup",
+    "limb_base_marker",
+    "start_trunk_clip",
+)
+
+
 def check_opts(opts):
     """Raise ValueError for keys of a registration options dict that nothing reads (a typo would otherwise be ignored
     silently): the keys of OPTS, plus 'start' whose keys are those of geomreg.native.OPTS."""
@@ -184,6 +236,23 @@ def check_opts(opts):
     bad += [f"start.{k}" for k in sorted(set(start) - set(native.OPTS))]
     if bad:
         raise ValueError(f"unknown option(s) {bad}; known: {sorted(OPTS)} and start: {sorted(native.OPTS)}")
+    from .model import check_limb_base_marker
+
+    check_limb_base_marker(opts.get("limb_base_marker"))
+    check_trunk_clip(opts.get("start_trunk_clip"))
+
+
+def check_trunk_clip(v):
+    """option start_trunk_clip: None (off) or (lo, hi) with 0 < lo < 1 < hi. Returns None or the pair of floats."""
+    if v is None:
+        return None
+    try:
+        lo, hi = (float(x) for x in v)
+    except (TypeError, ValueError):
+        raise ValueError(f"start_trunk_clip: None or a pair (lo, hi), got {v!r}") from None
+    if not 0.0 < lo < 1.0 < hi:
+        raise ValueError(f"start_trunk_clip: 0 < lo < 1 < hi wanted, got {v!r}")
+    return lo, hi
 
 
 # ----------------------------------------------------------------------------------------------- tensor helpers
@@ -282,9 +351,12 @@ def scan_codes(spec, T, V, N, o, sup_v, dev, claim=None, gate_v=None):
     return code
 
 
-def correspond(spec, T, V, N, code, gate_v, o, dev, sub=None):
+def correspond(spec, T, V, N, code, gate_v, o, dev, sub=None, gate_s=None, reach=None):
     """template -> scan and scan -> template pairs: nearest candidate among the K nearest with agreeing normals, a
-    compatible label and inside the vertex's gate. Returns dict of index / validity tensors."""
+    compatible label and inside the vertex's gate (gate_s: another per-vertex gate for scan -> template; None = gate_v).
+    reach = ordinary gate (nV,) or None: a pair beyond the ordinary gate (admitted by a reach gate only) also needs a scan
+    label equal to the vertex's bone or unlabelled (option f_reach_labels 'own'). Returns dict of index / validity
+    tensors."""
     Ps, Ns = spec.Ps_t, spec.Ns_t
     K = o["knn"]
     ar = torch.arange(T.nV, device=dev)
@@ -292,6 +364,9 @@ def correspond(spec, T, V, N, code, gate_v, o, dev, sub=None):
     d, idx = kn.dists[0].sqrt(), kn.idx[0]
     ok = (d < gate_v[:, None]) & ((N[:, None, :] * Ns[idx]).sum(-1) > o["ndot"]) & T.compat[code[idx], T.dom[:, None]]
     ok &= spec.sup_v[:, None]
+    if reach is not None and gate_s is None:
+        own = (code[idx] == T.dom[:, None]) | (code[idx] == T.code_unl)
+        ok &= (d < reach[:, None]) | own
     has1 = ok.any(1)
     f1 = ok.float().argmax(1)
     s1 = idx[ar, f1]
@@ -299,12 +374,17 @@ def correspond(spec, T, V, N, code, gate_v, o, dev, sub=None):
     sid = sub if sub is not None else torch.arange(len(Ps), device=dev)
     kn2 = knn_points(Ps[sid][None], V[None], K=K)
     d2, idx2 = kn2.dists[0].sqrt(), kn2.idx[0]
+    gs = gate_v if gate_s is None else gate_s
     ok2 = (
-        (d2 < gate_v[idx2])
+        (d2 < gs[idx2])
         & ((Ns[sid][:, None, :] * N[idx2]).sum(-1) > o["ndot"])
         & T.compat[code[sid]][torch.arange(len(sid), device=dev)[:, None], T.dom[idx2]]
     )
     ok2 &= spec.sup_v[idx2]
+    if reach is not None:
+        cs = code[sid][:, None]
+        own2 = (cs == T.dom[idx2]) | (cs == T.code_unl)
+        ok2 &= (d2 < reach[idx2]) | own2
     has2 = ok2.any(1)
     f2 = ok2.float().argmax(1)
     v2 = idx2[torch.arange(len(sid), device=dev), f2]
@@ -320,6 +400,16 @@ def sched(ab, f):
 def robust_w(r, floor):
     s = torch.clamp(1.4826 * r.abs().median(), min=floor) * 2.0
     return 1.0 / (1.0 + (r / s) ** 2)
+
+
+def reach_w(r, mask, w, floor_reach):
+    """robust weights w with the pairs in mask re-weighted at the same median but a larger floor (option
+    f_reach_robust): the scale of all pairs is set by the parts that already fit, and a real 2-5 % BL gap of a trunk
+    part (petiole node) would otherwise weigh 0.004-0.02"""
+    if len(r) == 0 or not bool(mask.any()):
+        return w
+    s = torch.clamp(1.4826 * r.abs().median(), min=floor_reach) * 2.0
+    return torch.where(mask, 1.0 / (1.0 + (r / s) ** 2), w)
 
 
 # ----------------------------------------------------------------------------------------------- loss terms
@@ -595,7 +685,12 @@ def _register(spec, start, opts=None, device="cpu", log=None):
     T = Tpl(tpl, dev)
     tt = lambda a, dt=torch.float32: torch.as_tensor(np.asarray(a), dtype=dt, device=dev)  # noqa: E731
     BL = spec.BL
-    info = {"opts": {k: v for k, v in o.items()}, "BL_norm": BL}
+    info = {"opts": {k: v for k, v in o.items() if not (k in NEW_OPTS and v == OPTS[k])}, "BL_norm": BL}
+    if (getattr(tpl, "limb_base_marker", None) or None) != (o["limb_base_marker"] or None):  # option limb_base_marker
+        raise ValueError(
+            f"limb_base_marker={o['limb_base_marker']!r} but the template's markers follow {tpl.limb_base_marker!r}: "
+            "build spec and start on geomreg.model.template(path, limb_base_marker=...)"
+        )
     spec.per_bone = o["per_bone"]
     spec.support = np.asarray(start.support, bool).copy()
     # ---- scan tensors (all envelope vertices; s2t uses an area-weighted subsample per correspondence update)
@@ -630,18 +725,25 @@ def _register(spec, start, opts=None, device="cpu", log=None):
     VT = VB
     if spec.limbs is not None and not o["gaster_tube"] and "G" in spec.limbs.limbs:  # ablation: gaster as a blob
         spec.limbs.limbs = {k: v for k, v in spec.limbs.limbs.items() if k != "G"}
+    tip_tol = o["tube_tip_tol_bl"]
     if o["tube"] and o["use_limbs"] and spec.limbs is not None:
         VT, targets, tinfo = tubes.tube_warp(
-            spec, VB, per_bone=o["per_bone"], radial=o["tube_radial"], warp_coxa=o["tube_coxa"]
+            spec,
+            VB,
+            per_bone=o["per_bone"],
+            radial=o["tube_radial"],
+            warp_coxa=o["tube_coxa"],
+            root_pose_maps=(As_, bs_) if o["tube_root_pose"] else None,
+            tip_tol_bl=tip_tol,
         )
     elif o["use_limbs"] and spec.limbs is not None:
         _, targets, tinfo = tubes.tube_warp(
-            spec, VB, per_bone=o["per_bone"], radial=False, warp_coxa=o["tube_coxa"]
+            spec, VB, per_bone=o["per_bone"], radial=False, warp_coxa=o["tube_coxa"], tip_tol_bl=tip_tol
         )  # ring targets only
     info["tube"] = tinfo
     claim = None
     if o["use_limbs"] and spec.limbs is not None:
-        ll, lb, _ = tubes.claims(spec, alpha=o["claim_alpha"], cos_min=o["claim_cos"])
+        ll, lb, _ = tubes.claims(spec, alpha=o["claim_alpha"], cos_min=o["claim_cos"], tip_tol_bl=tip_tol)
         claim = (tt(ll, torch.long), tt(lb, torch.long))
         info["claimed_share"] = float((ll >= 0).mean())
     rl = local_radius(spec, VT, targets)
@@ -679,9 +781,22 @@ def _register(spec, start, opts=None, device="cpu", log=None):
         ell = s / c
         return ell, torch.clamp(ell, min=o["data_scale"][0] * BL, max=o["data_scale"][1] * BL)
 
-    def update_corr(V, g_bl, code=None, relabel=True, kap=None):
+    # vertices of the fine-stage reach options (f_reach_gate / f_reach_robust): supported vertices of the trunk parts
+    reach_v = None
+    if o["f_reach_gate"] is not None or o["f_reach_robust"] is not None:
+        if o["f_reach_dir"] not in ("both", "s2t"):
+            raise ValueError(f"f_reach_dir must be 'both' or 's2t', not {o['f_reach_dir']!r}")
+        if o["f_reach_labels"] not in ("compatible", "own"):
+            raise ValueError(f"f_reach_labels must be 'compatible' or 'own', not {o['f_reach_labels']!r}")
+        rb = np.array([n.startswith("b_") or (bool(o["f_reach_coxa"]) and "_co_" in n) for n in tpl.names])
+        reach_v = tt(rb[tpl.dom] & sup_v_np, torch.bool)
+        info["reach_vertices"] = int(reach_v.sum())
+
+    def update_corr(V, g_bl, code=None, relabel=True, kap=None, reach_g=None, reach_floor=None):
         """kap = (kappa schedule value, boost tensor per unit): unit-relative gates with a per-unit boost that grows
-        while less than half of a unit's supported vertices find scan surface, and decays when most do"""
+        while less than half of a unit's supported vertices find scan surface, and decays when most do.
+        reach_g (x BL) / reach_floor (x BL): fine-stage reach options for the trunk parts' vertices (None = off); the
+        scan labels keep the ordinary gates"""
         with torch.no_grad():
             N = vnormals(V, T.F)
             kappa = None if kap is None else kap[0] * kap[1]
@@ -693,13 +808,24 @@ def _register(spec, start, opts=None, device="cpu", log=None):
             if o["n_scan"] and nS > o["n_scan"]:
                 p = spec.As / spec.As.sum()
                 sub = tt(rng.choice(nS, o["n_scan"], replace=False, p=p), torch.long)
-            c = correspond(spec, T, V, N, code, gate_v, o, dev, sub)
+            gate_c, gate_s = gate_v, None
+            if reach_g is not None:
+                g_r = torch.where(reach_v, torch.clamp(gate_v, min=reach_g * BL), gate_v)
+                if o["f_reach_dir"] == "s2t":
+                    gate_s = g_r
+                else:
+                    gate_c = g_r
+            own = reach_g is not None and o["f_reach_labels"] == "own"
+            c = correspond(spec, T, V, N, code, gate_c, o, dev, sub, gate_s=gate_s, reach=gate_v if own else None)
             Ps, Ns = spec.Ps_t, spec.Ns_t
             floor = o["robust_min"] * BL
             r1 = ((V[c["i1"]] - Ps[c["s1"]]) * Ns[c["s1"]]).sum(1)
             c["w1"] = robust_w(r1, floor) if len(r1) else r1
             r2 = ((V[c["v2"]] - Ps[c["s2"]]) * Ns[c["s2"]]).sum(1)
             c["w2"] = robust_w(r2, floor) if len(r2) else r2
+            if reach_floor is not None:
+                c["w1"] = reach_w(r1, reach_v[c["i1"]], c["w1"], reach_floor * BL)
+                c["w2"] = reach_w(r2, reach_v[c["v2"]], c["w2"], reach_floor * BL)
             c["a2"] = torch.ones_like(r2)
             c["med1"] = float(r1.abs().median() / BL) if len(r1) else float("nan")
             c["share1"] = float(c["has1"].float().sum() / spec.sup_v.float().sum().clamp(min=1))
@@ -975,6 +1101,22 @@ def _register(spec, start, opts=None, device="cpu", log=None):
         info["gate_boost_after_C"] = {tpl.names[j]: float(boost[j]) for j in range(nJ) if float(boost[j]) > 1.01}
     # ---- F: fine stage
     VF = VC
+    if o["fine"] and reach_v is not None and o["f_reach_unsup"] and o["f_reach_gate"] is not None:
+        # option f_reach_unsup: no reach within the reach gate's start of an unsupported trunk part (coarse result)
+        tb = np.array([n.startswith("b_") for n in tpl.names])
+        un = np.where(tb[tpl.dom] & ~sup_v_np)[0]
+        if len(un):
+            from scipy.spatial import cKDTree
+
+            Vc_np = VC.detach().cpu().numpy().astype(np.float64)
+            rv = np.where(reach_v.cpu().numpy())[0]
+            dd, _ = cKDTree(Vc_np[un]).query(Vc_np[rv])
+            near = rv[dd < float(o["f_reach_gate"][0]) * BL]
+            if len(near):
+                keep = reach_v.clone()
+                keep[tt(near, torch.long)] = False
+                reach_v = keep
+            info["reach_vertices_unsup_excluded"] = int(len(near))
     if o["fine"]:
         with torch.no_grad():
             len_ref = (VC[T.E[:, 0]] - VC[T.E[:, 1]]).norm(dim=1).clamp(min=1e-9)
@@ -992,8 +1134,15 @@ def _register(spec, start, opts=None, device="cpu", log=None):
                 Vc = VC + pc * U
             g_bl = sched(o["f_gate"], f)
             kap = (sched(o["f_kappa"], f), boost)
+            reach_g = None if o["f_reach_gate"] is None else sched(o["f_reach_gate"], f)
             state["corr"], state["code"] = update_corr(
-                Vc, g_bl, state["code"], relabel=(k % o["label_every"] == 0), kap=kap
+                Vc,
+                g_bl,
+                state["code"],
+                relabel=(k % o["label_every"] == 0),
+                kap=kap,
+                reach_g=reach_g,
+                reach_floor=o["f_reach_robust"],
             )
             if o["w_repel"] > 0:
                 with torch.no_grad():

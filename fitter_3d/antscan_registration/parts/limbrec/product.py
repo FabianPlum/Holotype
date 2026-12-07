@@ -146,6 +146,9 @@ def load_registration(reg_dir, name):
                 break
         if V is None or V.ndim != 2 or V.shape[1] != 3 or not np.isfinite(V).all():
             continue
+        from fitter_3d.antscan_registration.parts import partconf
+
+        partconf.check_marker_rule(z, p)  # option limb_base_marker: the recovery reads its markers
         pst = np.asarray(z["part_status"]).astype(str) if "part_status" in z.files else None
         reg_v = None
         if "reg_v" in z.files:

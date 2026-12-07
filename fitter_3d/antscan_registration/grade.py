@@ -19,6 +19,9 @@ Model-grade conditions (K = constants):
                     its medial curve) at most K['ZIGZAG_DEG']
   M7 frame          the joint product does not doubt left / right (frame check) -- per-side parts could be exchanged
   M8 native         the registration's own status is not 'failed' and its native parameters reproduce the mesh
+  M9 head end       (lever G_headend, only with --headend-check) a head end that the joint method doubted and only the
+                    registration both ways confirmed (state doubtful_confirmed_by_registration) is not model grade;
+                    the condition is absent from the record otherwise
 A condition that could NOT be evaluated (its check raised an error, the unposed bundle was not built) counts as not
 met: a specimen is model grade only when every condition was checked and holds.
 
@@ -48,6 +51,7 @@ LABEL = dict(
     M6_head_roll="head roll",
     M7_frame="left / right frame check",
     M8_native="native parameters",
+    M9_head_end="head end (registration check)",
 )
 
 
@@ -65,12 +69,15 @@ def filled_segments(seg, fillqa, seg_bones):
     return out
 
 
-def decide(spec, seg, part_code, fillqa, checks, reg_info, K=None, seg_bones=None):
+def decide(spec, seg, part_code, fillqa, checks, reg_info, K=None, seg_bones=None, seg_shape=None):
     """spec: rs.status specimen dict (specimen_class complete / partial / do_not_use, counts, head_end, reasons);
     seg: {segment: [code, reasons]}; fillqa: fill.make_bundle QA row of this specimen (or None: no bundle); checks:
     dict(tubes, head_roll) (or None: the checks failed); reg_info: dict(status, reasons) of the registration;
-    seg_bones: {segment: [bone names]}. Returns the grade dict."""
+    seg_bones: {segment: [bone names]}. Returns the grade dict.
+    seg_shape (None = seg, the default): the segment codes the antenna-shape check M5 judges (lever C_tarsus passes the
+    codes from before its truncation flags, so that a flag cannot raise the class)."""
     K = dict(K_GRADE, **(K or {}))
+    seg_m5 = seg if seg_shape is None else seg_shape
     cond, why = {}, []
     base = spec["specimen_class"]
     dnu = base == "do_not_use"
@@ -100,7 +107,7 @@ def decide(spec, seg, part_code, fillqa, checks, reg_info, K=None, seg_bones=Non
         n_ant = 0
         for name, q in tubes.items():
             kind, side = name.rsplit("_", 1)
-            if kind not in meas or seg.get(f"{meas[kind]}_{side}", [4])[0] not in (0, 1, 2):
+            if kind not in meas or seg_m5.get(f"{meas[kind]}_{side}", [4])[0] not in (0, 1, 2):
                 continue
             n_ant += 1
             if q.get("zigzag_excess_deg") is None:
@@ -122,6 +129,8 @@ def decide(spec, seg, part_code, fillqa, checks, reg_info, K=None, seg_bones=Non
     if K["ROLL_GATE"]:
         cond["M6_head_roll"] = None if roll_flag is None else not roll_flag
     cond["M7_frame"] = not spec["head_end"].get("roll_doubt")
+    if spec["head_end"].get("state") == "doubtful_confirmed_by_registration":  # lever G_headend (absent when off)
+        cond["M9_head_end"] = False
     cond["M8_native"] = reg_info.get("status") in ("ok", "review") and (
         reg_info.get("forward_err_um") is None or reg_info["forward_err_um"] < 1.0
     )
@@ -137,6 +146,8 @@ def decide(spec, seg, part_code, fillqa, checks, reg_info, K=None, seg_bones=Non
         f"contrast {hr.get('contrast')})",
         M7_frame="left / right naming doubted by the joint product's frame check",
         M8_native="registration status or native parameters not usable",
+        M9_head_end="head end doubted by the joint method and confirmed by the registration both ways only (not by "
+        "the antennae): not model grade",
     )
     failed = [k for k, v in cond.items() if v is not True]
     unchecked = [k for k, v in cond.items() if v is None]

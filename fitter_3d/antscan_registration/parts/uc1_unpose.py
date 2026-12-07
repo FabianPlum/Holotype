@@ -165,6 +165,54 @@ def bone_rotations(t, V, P, valid, mode="uc1"):
     return R
 
 
+# ---- untwist-0.2 (lever UT of levers.py, off unless asked for; regpipe-1.1 never calls it) ----------------------
+# For thin round limb tubes the scan does not fix the spin about the bone axis, and UC1's closed form above is then
+# decided by the tube's BEND about its chord (the template's own bend turned onto the specimen's), not by its section:
+# the sections end up turned by a different angle in every specimen. The option replaces, for
+# the bone types below, the bone's rotation relative to its parent by its swing part about the bone's own rest axis
+# (twist := 0); a leaf child (pt, an_3) follows its parent rigidly. Covered types chosen on evidence: the
+# rule makes their sections more consistent across specimens than the vertex fit; for tr / fe it does not.
+# untwist-0.2 leaves the scape (an_1) out (review of untwist-0.1): the scape is one rigid, curved segment, so its bend
+# direction is the one roll cue the scan gives; covering it made its mean no thicker and added short edges at the
+# scape-funiculus joint. The funiculus is then swing-only relative to UC1's own scape rotation.
+# Cost (named, not removed): the rule lines the SECTIONS up across specimens and lets the BENDS point where they fall, so
+# a mean mesh keeps less of the tubes' bend.
+UNTWIST_TYPES = ("ti", "ta", "an_2")
+UNTWIST_VERSION = "untwist-0.2"
+
+
+def untwist_bones(t, types=UNTWIST_TYPES):
+    """chain bones of the bone types `types` (default UNTWIST_TYPES; legs l_<k>_<type>_<side>, antennae an_1_<side> /
+    an_2_<side>), in joint order (parents precede children)"""
+    types = tuple(types)
+    out = []
+    for j, n in enumerate(t.names):
+        if t.chain_kid[j] < 0:
+            continue
+        if (n.startswith("l_") and n.split("_")[2] in types) or (n.startswith("an_") and n[:4] in types):
+            out.append(j)
+    return tuple(sorted(out))
+
+
+def untwist_rotations(t, R, P, bones):
+    """R (nJ,3,3) posed-from-template rotations (UC1) -> a copy in which every bone of `bones` (parents first) has the
+    swing-only rotation relative to its parent's FINAL rotation: R'_j = Rmin(R'_p a0_j -> a_j) R'_p. Its leaf child
+    (a chain child without a chain child of its own) turns with it in the rest frame: R'_c = R_c R_j^T R'_j. A bone whose
+    pivot chord is degenerate keeps UC1's rotation (UC1 used Kabsch there). Pivots and rest skeleton do not change."""
+    R2 = R.copy()
+    for j in sorted(bones):
+        c, p = t.chain_kid[j], t.parents[j]
+        a = P[c] - P[j]
+        if c < 0 or not np.linalg.norm(a) > 1e-9 * max(1.0, np.abs(P).max()):
+            continue
+        Rn = _min_rotation(R2[p] @ (t.J0[c] - t.J0[j]), a) @ R2[p]
+        Q = R[j].T @ Rn  # rest-frame rotation about a0_j (R_j and R'_j both carry a0_j onto a)
+        R2[j] = Rn
+        if t.chain_kid[c] < 0 and len(t.bone_v[c]):
+            R2[c] = R[c] @ Q
+    return R2
+
+
 def rest_skeleton(t, P, R):
     Jr = np.zeros((t.nJ, 3))
     for j in range(1, t.nJ):
@@ -187,8 +235,9 @@ def blend_inverse(t, V, R, P, Jr):
     return X, bad, M, tv
 
 
-def unpose(V, valid=None, t=None, mode="uc1", P=None, iters=0):
-    """V (10235,3) micrometres, any frame. Returns dict (see module docstring). `mode` / `P` only for experiments."""
+def unpose(V, valid=None, t=None, mode="uc1", P=None, iters=0, untwist=None):
+    """V (10235,3) micrometres, any frame. Returns dict (see module docstring). `mode` / `P` only for experiments.
+    untwist: None (regpipe-1.1) or a tuple of bone indices (untwist_bones(t)) for the untwist rule (lever UT)."""
     t = t or template()
     assert all(t.parents[j] < j for j in range(1, t.nJ)), "parents must precede children"
     V = np.asarray(V, np.float64)
@@ -197,6 +246,8 @@ def unpose(V, valid=None, t=None, mode="uc1", P=None, iters=0):
     P = t.Jreg @ V if P is None else np.asarray(P, np.float64)
     for it in range(1 + iters):
         R = bone_rotations(t, V, P, valid, mode)
+        if untwist:
+            R = untwist_rotations(t, R, P, untwist)
         Jr = rest_skeleton(t, P, R)
         X, bad, M, tv = blend_inverse(t, V, R, P, Jr)
         if it < iters:  # pivots := J_regressor of the REST mesh, carried back to the posed mesh by the parent bone

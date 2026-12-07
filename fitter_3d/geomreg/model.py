@@ -52,10 +52,109 @@ LIMB_CHAINS = {
     # the gaster as a tube along the scan's TRUNK path (base -> apex): gasters curl, a straight bone cannot
     "G": ["b_a_5", "b_a_4", "b_a_3"],
 }
+# the limb bases: the proximal joint of every leg and antenna chain (6 coxae, 2 scapes); their parent is a trunk part
+LIMB_BASES = tuple(chain[-1] for limb, chain in LIMB_CHAINS.items() if limb != "G")
+
+# ---- registration option `limb_base_marker` (geomreg.surface.OPTS; default off = the skin-weight ring of every joint)
+# The ring marker of a joint is the AREA-weighted centroid of the vertices whose summed skinning weight d of the joint's
+# subtree lies in the blend band 0.25..0.75. Where the band is much wider on one side of the part, the centroid moves
+# to that side. OmniAnt's front coxae touch each other at the midline and their blend band spreads over that contact,
+# so the front coxa ring marker lies 0.19 coxa lengths off the coxa's own axis (the line through the centres of its
+# cross-sections at 0.2-0.5 of its length), the mid coxa ring 0.11, the hind 0.05, the scape 0.07; the isoline marker
+# below lies 0.07 / 0.04 / 0.02 / 0.06 off (FCOXA template probe, 2026-11-30). A registration that puts the ring marker
+# on a joint at the junction centre puts the coxa beside the scan's coxa, and the surface stages then pull the body
+# against the marker term (folds at the coxa base).
+# Rule "isoline": the same band, LENGTH-weighted (coarea form of the ring): the mean over levels l in the band (the
+# ring's kernel 1 - |2l - 1| + 0.05 as level weight) of the length-weighted centroid of the l-isoline of d (its largest
+# loop). An isoline point lies on a mesh edge at fixed interpolation weights, so the marker stays one fixed row of
+# non-negative vertex weights; the band (where along the part the articulation is) is the ring's. Applied to the limb
+# bases only. Rule "isoline_coxae" (INTEG-3): the same rows for the six coxae only; the scapes keep their ring, which
+# lies about as near the scape's axis as the isoline marker (0.07 / 0.06 scape lengths), so the rule would only move a
+# marker that the scape option (tube_root_pose) was reviewed with.
+LIMB_BASE_RULES = ("isoline", "isoline_coxae")
+RULE_BASES = {"isoline": LIMB_BASES, "isoline_coxae": tuple(n for n in LIMB_BASES if "_co_" in n)}
+ISOLINE_LEVELS = tuple(0.275 + 0.05 * k for k in range(10))  # mid-points of ten slices of the band 0.25..0.75
+
+
+def check_limb_base_marker(rule):
+    """None / False = off; else a rule of LIMB_BASE_RULES (ValueError otherwise). Returns the rule or None."""
+    if rule in (None, False):
+        return None
+    if rule not in LIMB_BASE_RULES:
+        raise ValueError(f"limb_base_marker: unknown rule {rule!r}; known: {', '.join(LIMB_BASE_RULES)} (or false)")
+    return rule
+
+
+def _edges(F):
+    """unique edges (nE, 2) and, per face, the indices of its edges 01, 12, 20 (nF, 3)"""
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    E, inv = np.unique(np.sort(e, 1), axis=0, return_inverse=True)
+    return E, np.asarray(inv).reshape(3, len(F)).T
+
+
+def isoline_row(V0, F, d, levels=ISOLINE_LEVELS):
+    """(nV,) non-negative row, sum 1: the kernel-weighted mean over `levels` of the length-weighted centroid of the
+    largest loop of each level's isoline of the per-vertex field d on the mesh (V0, F). None when no level has one."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    E, fe = _edges(F)
+    nV = len(V0)
+    out, tot = np.zeros(nV), 0.0
+    for lv in levels:
+        a, b = d[E[:, 0]], d[E[:, 1]]
+        cut = (a < lv) != (b < lv)  # half-open: a vertex exactly at the level counts as above it
+        if not cut.any():
+            continue
+        t = np.zeros(len(E))
+        t[cut] = (lv - a[cut]) / (b[cut] - a[cut])
+        P = V0[E[:, 0]] * (1 - t)[:, None] + V0[E[:, 1]] * t[:, None]
+        fc = cut[fe]
+        two = fc.sum(1) == 2  # half-open cuts: a face has 0 or 2 cut edges
+        seg = fe[two][fc[two]].reshape(-1, 2)  # the two cut edges of each crossed face, in face order
+        if not len(seg):
+            continue
+        ids, loc = np.unique(seg, return_inverse=True)
+        loc = loc.reshape(-1, 2)
+        n = len(ids)
+        _, lab = connected_components(
+            coo_matrix((np.ones(len(loc)), (loc[:, 0], loc[:, 1])), shape=(n, n)), directed=False
+        )
+        sl = np.linalg.norm(P[seg[:, 0]] - P[seg[:, 1]], axis=1)
+        comp = lab[loc[:, 0]]
+        keep = comp == np.argmax(np.bincount(comp, weights=sl))
+        if sl[keep].sum() <= 0:
+            continue
+        row = np.zeros(nV)
+        for k in (0, 1):
+            e = seg[keep, k]
+            np.add.at(row, E[e, 0], 0.5 * sl[keep] * (1 - t[e]))
+            np.add.at(row, E[e, 1], 0.5 * sl[keep] * t[e])
+        wl = 1 - abs(2 * lv - 1) + 0.05  # the ring's kernel
+        out += wl * row / row.sum()
+        tot += wl
+    return out / tot if tot > 0 else None
+
+
+def limb_base_rows(t, rule):
+    """{joint index: (nV,) marker row} of the limb bases under `rule` (check_limb_base_marker) for a template object
+    with V0, F, W (rows summing to 1), idx and descendants(j) (geomreg's Template and SKEL-REG's both have them).
+    A limb base whose field has no isoline keeps its ring row (not in the dict)."""
+    rule = check_limb_base_marker(rule)
+    out = {}
+    if rule is None:
+        return out
+    for n in RULE_BASES[rule]:
+        j = t.idx[n]
+        r = isoline_row(t.V0, t.F, t.W[:, t.descendants(j)].sum(1))
+        if r is not None:
+            out[j] = r
+    return out
 
 
 class Template:
-    def __init__(self, path):
+    def __init__(self, path, limb_base_marker=None):
+        self.limb_base_marker = check_limb_base_marker(limb_base_marker)  # option: marker rows of the limb bases
         dd = pickle.load(open(path, "rb"), encoding="latin1")
         self.names = [str(n) for n in dd["J_names"]]
         self.idx = {n: i for i, n in enumerate(self.names)}
@@ -186,6 +285,8 @@ class Template:
         f = float(np.clip(((c4 - a) @ (b - a)) / ((b - a) @ (b - a)), 0.2, 0.8))
         M[i4] = (1 - f) * M[i3] + f * M[i5]
         M[0] = M[self.idx["b_h"]]
+        for j, row in limb_base_rows(self, self.limb_base_marker).items():  # option limb_base_marker (off: none)
+            M[j] = row
         self.gaster_fraction = f
         self._M = M
         return M
@@ -270,19 +371,23 @@ class Template:
         return out
 
 
-@functools.lru_cache(maxsize=2)
-def _template(path):
-    t = Template(path)
+@functools.lru_cache(maxsize=4)
+def _template(path, limb_base_marker=None):
+    t = Template(path, limb_base_marker)
     t.marker_regressor()
     return t
 
 
-def template(path=None):
+def template(path=None, limb_base_marker=None):
+    """the template of the model file `path` (default: set_default_model). limb_base_marker: the registration option of
+    the same name (None / False = the skin-weight ring markers; a rule of LIMB_BASE_RULES = another template object
+    whose limb-base marker rows follow that rule)."""
     if path is None:
         path = _DEFAULT_PKL[0]
     if path is None:
         raise RuntimeError("geomreg.model.template(): no model path; call set_default_model(path) first")
-    t = _template(path)
+    rule = check_limb_base_marker(limb_base_marker)
+    t = _template(path) if rule is None else _template(path, rule)
     if getattr(t, "mk0", None) is None:
         t.mk0 = t.marker_regressor() @ t.V0  # rest virtual markers (model units)
         t.path = path
