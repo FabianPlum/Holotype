@@ -1307,8 +1307,8 @@ def main(argv=None):
         if outcome == "error":
             node.error = f"{now()}\n{traceback.format_exc()}"
         node.stop_jobs(node.jobs, "interrupted")
+    log(f"plan {node.plan_name}: {outcome}")  # before the last status write, which copies the log to the store
     node.attempt("writing the node status", lambda: node.write_status(outcome))
-    log(f"plan {node.plan_name}: {outcome}")
     if outcome != "stopped":  # stopped: the instance is going away or a person is taking over
         try:
             node.scale_to_zero()
