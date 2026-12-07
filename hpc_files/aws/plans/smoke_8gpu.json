@@ -1,6 +1,6 @@
 {
   "name": "smoke_8gpu",
-  "description": "Functional test of an 8-GPU node with 80 GB GPUs before a real plan: two epochs of each kind of run on a sliver of the data, at the real per-GPU batch sizes, with the periodic visualisations switched on, then two benchmarks (the stick cooldown's starting checkpoint, whose validation numbers are known from the workstation, and the monocular smoke model). Results go to results/smoke_* and results/bench/. `holotype_aws.py reset` clears them before a repeat.",
+  "description": "Functional test of an 8-GPU node with 80 GB GPUs before a real plan: two epochs of each kind of run on a sliver of the data, the cooldowns at their real per-GPU batch sizes and the monocular run at 64 per GPU on 4 GPUs (its real 256 samples per step; its world size of 8 is first seen in the real run), with the periodic visualisations switched on, then two benchmarks (the stick cooldown's starting checkpoint, whose validation numbers are known from the workstation, and the monocular smoke model). Results go to results/smoke_* and results/bench/. `holotype_aws.py reset --plan smoke_8gpu --yes` clears them, benchmarks included, before a repeat.",
   "gpus": 8,
   "gpu_mem_gib": 80,
   "stages": [

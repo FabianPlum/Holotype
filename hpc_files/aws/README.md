@@ -33,7 +33,8 @@ All commands run from the repository root on the workstation, with a valid login
    | `p4d.24xlarge`, `p4de.24xlarge` (8 x A100) | 96 | the same two |
    | `g6e.48xlarge` (8 x L40S 48 GB) | 192 | "Running On-Demand G and VT instances" / "All G and VT Spot Instance Requests" |
 
-   Large requests go to AWS Support and can take days.
+   Large requests go to AWS Support and can take days. Two nodes at once need twice the vCPUs (384 for two
+   `p5.48xlarge` on Spot).
 2. **Base stack and cost alert.**
 
        python hpc_files/aws/holotype_aws.py deploy-base
@@ -50,42 +51,65 @@ All commands run from the repository root on the workstation, with a valid login
 
    An input such as `checkpoints/stick_blocked/checkpoint_epoch_0599.pth` is looked for under each directory as
    that whole path, without its first folder (`stick_blocked/checkpoint_epoch_0599.pth`) and as the bare file
-   name; the directories are not searched any deeper. The file must match `inputs.sha256`. `--bench-tool` is needed for benchmark jobs: the wrapper
-   (`diagnostics/results_wrapup_2026-11/eval_per_sample.py` on the author's workstation) is staged unchanged.
+   name; the directories are not searched any deeper. The file must match `inputs.sha256`. Each input is uploaded
+   with its sha256 as object metadata; a stored input whose recorded sha256 differs is replaced (objects staged
+   without one are compared by size, and the nodes check every hash anyway). `--bench-tool` is needed for benchmark
+   jobs: the wrapper (`diagnostics/results_wrapup_2026-11/eval_per_sample.py` on the author's workstation) is staged
+   unchanged.
 4. **Prepare** (no GPU quota needed). A small instance builds the conda environment and the ViT-L weights
    cache once and checks every input in the bucket against its hash:
 
-       python hpc_files/aws/holotype_aws.py deploy-node prep --plan prepare --instance-type m5.xlarge
+       python hpc_files/aws/holotype_aws.py deploy-node prep --plan prepare --instance-type m5.xlarge --market on-demand
        python hpc_files/aws/holotype_aws.py start prep        # ends itself; then: status
 
-5. **Smoke test** on the real node type: two epochs of each kind of run on a sliver of data at the real per-GPU
-   batch sizes, then two benchmarks. `smoke_8gpu` is for 80 GB GPUs, `smoke_8gpu_40gb` for 40 to 48 GB.
+5. **Smoke test** on the real node type: two epochs of each kind of run on a sliver of data, then two benchmarks.
+   The cooldowns run at their real per-GPU batch sizes; run 1 runs at 64 per GPU on 4 GPUs, the same 256 samples
+   per step as its 32 x 8 in the real plans (its world size of 8 is first seen in the real run). `smoke_8gpu` is
+   for 80 GB GPUs, `smoke_8gpu_40gb` for 40 to 48 GB.
 
        python hpc_files/aws/holotype_aws.py deploy-node a --plan smoke_8gpu --instance-type p5.48xlarge --market spot
        python hpc_files/aws/holotype_aws.py start a
        python hpc_files/aws/holotype_aws.py status --tail
 
-   It has passed when every job is `DONE` without a `CHECK:` line, `nodes/a/holotype-node.log` shows PyTorch
-   2.3.1, CUDA 11.8 and pytorch3d 0.7.8, and the node has ended itself. To see a resume, end one trainer through
-   Session Manager while it runs. Before a repeat, clear the old results: a job with a marker is skipped, and one
-   without resumes from its newest stored checkpoint.
+   It has passed when
+   - every job is `DONE` with `launches 1` and without a `CHECK:` line. A relaunch is reported as a `CHECK:` line
+     ("launch N ended with ..."), so a trainer that crashes after each checkpoint, e.g. in its plots, cannot pass.
+     The one exception is a trainer you end by hand to see a resume (through Session Manager, while it runs).
+   - each training job's plots exist for both epochs under `results/smoke_*/files/`,
+   - the e0599 benchmark (`results/bench/sticks_fold2_cooldown/e0599_val/files/out/benchmark_*/benchmark_report.txt`)
+     shows `Val: 5064`, MPJPE about 2.063 mm and PCK@5px about 0.479 (native, reprojected labels), as on the
+     workstation; small differences from the GPU type are expected,
+   - `nodes/a/holotype-node.log` shows PyTorch 2.3.1, CUDA 11.8 and pytorch3d 0.7.8, and the node has ended itself.
 
-       python hpc_files/aws/holotype_aws.py reset smoke_sticks_fold2_cooldown smoke_sticks_mono_fold2 \
-           smoke_mouse_fold2_cooldown --yes
+   Before a repeat, clear the old results of every job of the plan, benchmarks included: a job with a marker is
+   skipped, and one without resumes from its newest stored checkpoint.
 
-6. **Run.** Point the stopped node at the real plan and start it. `start` says what the node will do with each
-   job (skip, resume, start) before it launches the instance.
+       python hpc_files/aws/holotype_aws.py reset --plan smoke_8gpu --yes
 
-       python hpc_files/aws/holotype_aws.py deploy-node a --plan one_node_8x80gb --instance-type p5.48xlarge --market spot
+6. **Run.** Point the stopped nodes at the real plans and start them. `start` says what a node will do with each
+   job (skip, resume, start) before it launches the instance. The decided setup is two nodes:
+
+       python hpc_files/aws/holotype_aws.py deploy-node a --plan two_nodes_8x80gb_a --instance-type p5.48xlarge --market spot
+       python hpc_files/aws/holotype_aws.py deploy-node b --plan two_nodes_8x80gb_b --instance-type p5.48xlarge --market spot
        python hpc_files/aws/holotype_aws.py start a
+       python hpc_files/aws/holotype_aws.py start b
        python hpc_files/aws/holotype_aws.py status --tail
+
+   With quota for one node only, use `one_node_8x80gb` on node a (everything in a row, about 57 h instead of 24 and
+   33 h). Never run two plans that share a run at the same time: `start` refuses when another node reported one of
+   the plan's jobs as running in the last 20 minutes, but it cannot see a node that has not reported yet.
 
    `deploy-node` starts nothing, and it refuses a node that is running: a new plan would apply to the next
    instance (after a Spot interruption, the replacement), and a change of market or subnets makes the group
    replace the running instance. The AMI id is resolved once, recorded in `specs/ami.json` in the bucket and
-   reused, so the runs use the image the smoke test ran on (`--refresh-ami` takes the newest).
+   reused, so the runs use the image the smoke test ran on (`--refresh-ami` takes the newest). `--market` has no
+   default, so that a re-deploy cannot quietly change it.
    For run 1 (`sticks_mono_fold2`) also look at the first epochs' log by hand: `joint_limit_regularization` and
    `joint_twist_regularization` must be present and falling. The supervisor does not check them.
+
+   A real run marked `FAILED` keeps its checkpoints. `reset --marker-only <run> --yes` removes only the marker, so
+   that the next `start` resumes it from its newest stored checkpoint; `reset --real-run <run> --yes` deletes its
+   results and starts it over.
 7. **Benchmark.** A benchmark is a plan too:
 
        python hpc_files/aws/holotype_aws.py bench-plan picks sticks_fold2_cooldown:0749:val sticks_fold2_cooldown:final:test
@@ -96,6 +120,8 @@ All commands run from the repository root on the workstation, with a valid login
    launch).
 8. **Fetch.** `python hpc_files/aws/holotype_aws.py fetch sticks_fold2_cooldown --to <results dir> --checkpoints 0749,final`
    downloads logs, config and plots, and the named checkpoints; it fails if a named checkpoint is not there.
+   A benchmark job has no checkpoints: `fetch bench/sticks_fold2_cooldown/e0749_val --to <results dir>` downloads
+   its logs and `out/` (report and `per_sample_errors.npz`).
    `training_history.json` is written by the multi-view trainer only, when a run finishes, and covers that last
    launch only. Run 1 writes none: its loss history is inside each checkpoint.
 9. **Clean up.** `stop <node>` ends an instance at any time. Delete node stacks when done. The bucket is kept
@@ -132,7 +158,10 @@ The monocular run's commit (989989b7) ignores `gradient_accumulation_steps`, so 
 `"accumulation": false` and plans must reach 256 with batch size and GPU count alone.
 
 A benchmark job scores one checkpoint on one GPU with the staged `eval_per_sample.py`, against the code of the
-run's commit. Results land in `results/bench/<run>/e<epoch>_<split>/`.
+run's commit. Results land in `results/bench/<run>/<job>/`, where the job is `e<epoch as in the checkpoint
+name>_<split>` (`e0749_val` for the multi-view runs, `e649_val` for run 1) or `final_model_<split>`. For run 1
+(single view) the wrapper records per-sample 3D errors only: its `per_sample_errors.npz` has no 2D records, and
+its 2D PCK exists only as the aggregate in `benchmark_report.txt`, so per-sample 2D analysis must skip run 1.
 
 ## What the supervisor does
 
@@ -149,13 +178,21 @@ run's commit. Results land in `results/bench/<run>/e<epoch>_<split>/`.
   the learning rate, the time per epoch and the spec's health checks: dropped keypoint losses, skipped steps,
   replicas out of sync, wrong or missing resume, wrong world size, a rank that did not join NCCL or a fall-back
   to gloo, wrong first learning rate (head and, for run 1, backbone). Problems are reported, not acted on.
-- Relaunches a job that exits or whose log is silent for 45 minutes. Three launches in a row without a new
-  checkpoint, or a run the trainer stopped as diverged, mark it `FAILED`. A job is `DONE` when its
-  `final_model.pth` is in the bucket; a trainer that fails after writing it is reported as a problem on the
-  marker. Markers are files in `results/<run>/`; a node skips jobs that have one.
+- Relaunches a job that exits or whose log is silent for 45 minutes (120 for a benchmark, whose loop prints
+  nothing). Every relaunch is kept as a problem in the status and the marker ("launch N ended with ..."). Three
+  launches in a row without a new checkpoint, or a run the trainer stopped as diverged, mark it `FAILED`. A job is
+  `DONE` when its `final_model.pth` is in the bucket; a trainer that fails after writing it is reported as a
+  problem on the marker. Markers are files in `results/<run>/`; a node skips jobs that have one.
 - Keeps the jobs apart: an error while looking at one job (the bucket does not answer, a bad checkpoint) is
-  logged and tried again, or fails that job only. The other jobs of the stage keep running.
-- When the plan has ended, sets its Auto Scaling group to 0, which terminates the instance.
+  logged and tried again, or fails that job only. The other jobs of the stage keep running. A job whose
+  checkpoints or final model are still only on the node is never given up for failed looks. Store calls outside
+  the looks (preparation, the marker check before each stage) are tried six times a minute apart.
+- Ends every process of a launch, also workers torchrun started in sessions of their own after their launcher has
+  died: each launch's processes carry a marker in their environment (`HOLOTYPE_LAUNCH`).
+- Sets aside (`stale_<time>/`, not deleted) local checkpoints of a run of which the store holds none, so that a
+  work directory reused after `reset` (dry runs) cannot pass an old run's files off as new.
+- When the plan has ended, sets its Auto Scaling group to 0, which terminates the instance. If that call keeps
+  failing, the supervisor exits with 1, and the service unit runs it again to repeat the ending.
 
 Two things end a node that the supervisor does not: a CloudWatch alarm sets the group to 0 after an hour below
 0.25% CPU, and `holotype_aws.py stop <node>`. After the alarm has fired, `start` waits until it has cleared.
@@ -163,10 +200,12 @@ Two things end a node that the supervisor does not: a CloudWatch alarm sets the 
 ### Spot
 
 With `--market spot` the node costs about half and can be taken back with two minutes' notice. The supervisor
-sees the notice, uploads every complete checkpoint at once and writes the notice into the node's status. When the
-instance is stopped, it ends the trainers, saves what they wrote, marks nothing as failed and leaves the group's
-capacity at 1, so the group launches a replacement that resumes each job from its newest stored checkpoint. At
-most the epochs since the last periodic checkpoint are lost (five with the shipped configs).
+sees the notice, uploads every complete checkpoint at once, launches nothing new and writes the notice into the
+node's status. When the instance is stopped, it ends the trainers, saves what they wrote, marks nothing as failed
+and leaves the group's capacity at 1, so the group launches a replacement that resumes each job from its newest
+stored checkpoint. At most the epochs since the last periodic checkpoint are lost (five with the shipped
+configs). If the plan's last jobs end within the notice window, the plan ends normally and the group goes to 0.
+An instance still running ten minutes after a notice carries on as if there had been none.
 
 ## Dry run without AWS
 

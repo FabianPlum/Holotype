@@ -4,12 +4,12 @@
     python hpc_files/aws/holotype_aws.py deploy-base
     python hpc_files/aws/holotype_aws.py deploy-budget --email you@example.org --limit 3000
     python hpc_files/aws/holotype_aws.py stage --inputs-from ~/data --inputs-from /path/to/checkpoints_parent
-    python hpc_files/aws/holotype_aws.py deploy-node a --plan one_node_8x80gb --instance-type p5.48xlarge --market spot
+    python hpc_files/aws/holotype_aws.py deploy-node a --plan two_nodes_8x80gb_a --market spot   # p5.48xlarge
     python hpc_files/aws/holotype_aws.py start a
     python hpc_files/aws/holotype_aws.py status
     python hpc_files/aws/holotype_aws.py fetch sticks_fold2_cooldown --to /results --checkpoints 0749,final
     python hpc_files/aws/holotype_aws.py stop a
-    python hpc_files/aws/holotype_aws.py reset smoke_sticks_fold2_cooldown --yes
+    python hpc_files/aws/holotype_aws.py reset --plan smoke_8gpu --yes
 
 The AWS profile and Region come from --profile / --region (defaults: $AWS_PROFILE or "holotype", us-east-2). The
 bucket is read from the base stack; --store names another store, e.g. a local directory for a dry run with
@@ -17,6 +17,7 @@ node/holotype_node.py. See hpc_files/aws/README.md.
 """
 
 import argparse
+import calendar
 import glob
 import json
 import os
@@ -93,7 +94,16 @@ class Cloud:
             command += ["--parameter-overrides"] + [f"{key}={value}" for key, value in parameters.items()]
         if review:
             command.append("--no-execute-changeset")
-        subprocess.run(command, check=True)
+        output = []
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:  # shown as it comes
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                output.append(line)
+        if process.returncode:
+            sys.exit(f"{stack}: aws cloudformation deploy failed ({process.returncode}), see above")
+        if "No changes to deploy" in "".join(output):
+            print(f"{stack}: no changes")
+            return False
         if review:
             print(
                 f"{stack}: change set created, NOTHING deployed. Execute it with `aws cloudformation"
@@ -131,6 +141,13 @@ def cached_sha256(path):
         with open(SHA_CACHE, "w") as f:
             json.dump(cache, f, indent=1)
     return cache[tag]
+
+
+def stored_sha256(store, key):
+    """sha256 of a stored input: recorded with the S3 object at upload (None if not), or hashed in a local store."""
+    if isinstance(store, node.LocalStore):
+        return cached_sha256(store._path(key))
+    return store.stored_sha256(key)
 
 
 def find_input(key, digest, directories):
@@ -194,16 +211,24 @@ def cmd_stage(cloud, args):
     for key in sorted(wanted):
         stored = store.exists(f"inputs/{key}")
         path = find_input(key, sums[key], args.inputs_from)
-        if stored and not path:
-            print(f"  inputs/{key}: already in the store (no local file with the manifest's sha256 to compare it with)")
-        elif stored and store.size(f"inputs/{key}") == os.path.getsize(path):
-            print(f"  inputs/{key}: already in the store")
-        elif not path:
+        if stored:
+            digest = stored_sha256(store, f"inputs/{key}")
+            if digest == sums[key]:
+                print(f"  inputs/{key}: already in the store (sha256 matches)")
+                continue
+            if digest is None and not path:
+                print(f"  inputs/{key}: already in the store (no sha256 recorded and no local file to compare)")
+                continue
+            if digest is None and store.size(f"inputs/{key}") == os.path.getsize(path):
+                # staged before digests were recorded: not worth hours of upload; the nodes check the sha256
+                print(f"  inputs/{key}: already in the store (same size; no sha256 recorded, the nodes check it)")
+                continue
+        if not path:
             missing.append(key)
-        else:
-            why = "the stored object has another size, replacing it with" if stored else "uploading"
-            print(f"  inputs/{key}: {why} {path} ({os.path.getsize(path) / 1e9:.2f} GB)")
-            store.upload(path, f"inputs/{key}")
+            continue
+        why = "the stored object differs, replacing it with" if stored else "uploading"
+        print(f"  inputs/{key}: {why} {path} ({os.path.getsize(path) / 1e9:.2f} GB)")
+        store.upload(path, f"inputs/{key}", sha256=sums[key])
     if missing:
         sys.exit("no local file with the manifest's sha256 for: " + ", ".join(missing) + " (see --inputs-from)")
 
@@ -225,7 +250,9 @@ def cmd_deploy_budget(cloud, args):
     """The cost alert is a stack of its own in us-east-1, whatever Region the nodes run in."""
     parameters = {"BudgetEmail": args.email, "BudgetLimitUsd": args.limit}
     parameters = {key: value for key, value in parameters.items() if value is not None}
-    if cloud.stack(BUDGET_STACK, BUDGET_REGION) is None and not args.email:
+    existing = cloud.stack(BUDGET_STACK, BUDGET_REGION)
+    # a stack left in REVIEW_IN_PROGRESS by --review is still created from scratch: no previous values to keep
+    if (existing is None or existing["StackStatus"] == "REVIEW_IN_PROGRESS") and not args.email:
         sys.exit("--email is needed to create the budget")
     template = os.path.join(HERE, "cfn", "holotype-training-budget.yaml")
     cloud.deploy(BUDGET_STACK, template, parameters, args.review, region=BUDGET_REGION)
@@ -261,10 +288,16 @@ def choose_image(cloud, store, args):
     else:
         image = cloud.call("ssm", "get-parameter", "--name", args.image_parameter, query="Parameter.Value")
         source = args.image_parameter
-    described = cloud.call("ec2", "describe-images", "--image-ids", image, query="Images[0].[RootDeviceName,Name]")
-    if not described:
+    try:
+        query = "Images[0].[RootDeviceName,Name,State]"
+        described = cloud.call("ec2", "describe-images", "--image-ids", image, query=query)
+    except RuntimeError as error:  # a deregistered image is first listed, then empty, then an error
+        if "InvalidAMIID" not in str(error):
+            raise
+        described = None
+    if not described or described[2] != "available":
         sys.exit(f"AMI {image} ({source}) is not available any more: pass --refresh-ami and repeat the smoke test")
-    root, name = described
+    root, name, _state = described
     if not args.review and (not record or record["image"] != image):
         record = {"image": image, "name": name, "from": source, "recorded": node.now()}
         store.write_text(IMAGE_RECORD, json.dumps(record, indent=2) + "\n")
@@ -334,6 +367,26 @@ def set_capacity(cloud, name, capacity):
     print(f"{group_name(name)}: desired capacity {capacity}")
 
 
+def is_disposable(name):
+    """Smoke and benchmark jobs, whose results may be deleted without --real-run."""
+    return name.startswith(("smoke_", "bench/"))
+
+
+def running_elsewhere(store, name, here):
+    """The other node that reported the job as live within the last 20 minutes, or None."""
+    key = f"results/{name}/status.json"
+    if not store.exists(key):
+        return None
+    status = json.loads(store.read_text(key))
+    if status.get("state") not in ("starting", "running") or status.get("node") in (None, here):
+        return None
+    try:
+        age = time.time() - calendar.timegm(time.strptime(status.get("updated", ""), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+    return status["node"] if age < 20 * 60 else None
+
+
 def cmd_start(cloud, args):
     """Say what the node will do with each job of its plan, wait out a still-ringing idle alarm, then start it."""
     stack = cloud.stack(f"holotype-node-{args.name}")
@@ -343,20 +396,34 @@ def cmd_start(cloud, args):
     store = cloud.store()
     plan = json.loads(store.read_text(f"specs/plans/{plan_name}.json"))
     print(f"node {args.name}, plan {plan_name}:")
-    open_jobs = 0
+    open_jobs, busy = 0, []
     for job in plan_jobs(plan):
         name = node.job_name(job)
         marker = next((m for m in ("DONE", "FAILED") if store.exists(f"results/{name}/{m}")), None)
         newest = node.newest_checkpoint(store.list(f"results/{name}/checkpoints/")) if "run" in job else None
-        if marker:
-            print(f"  {name}: {marker} in the store, will be SKIPPED (`reset {name}` to run it again)")
+        if marker == "FAILED" and newest and not is_disposable(name):
+            print(
+                f"  {name}: FAILED in the store, will be SKIPPED. `reset --marker-only {name}` resumes it from"
+                f" {os.path.basename(newest)}; `reset --real-run {name}` deletes its results and starts it over"
+            )
+        elif marker:
+            again = f"reset {name}" if is_disposable(name) else f"reset --real-run {name}"
+            print(f"  {name}: {marker} in the store, will be SKIPPED (`{again}` to run it again)")
         elif newest:
             print(f"  {name}: resumes from its stored {os.path.basename(newest)}")
         else:
             print(f"  {name}: starts from the beginning")
         open_jobs += not marker
+        other = running_elsewhere(store, name, args.name)
+        if other and not marker:
+            busy.append(f"{name} (node {other})")
     if plan["stages"] and not open_jobs and not args.force:
         sys.exit("every job of the plan has a marker: the node would do nothing. `reset` the jobs, or pass --force.")
+    if busy and not args.force:
+        sys.exit(
+            "another node reported these jobs as running in the last 20 minutes: " + ", ".join(busy) + ". Two nodes"
+            " on one job write the same checkpoints and markers. Stop the other node first, or pass --force."
+        )
     alarm = cloud.call(
         "cloudformation", "describe-stack-resource", "--stack-name", stack["StackName"],
         "--logical-resource-id", "IdleAlarm", query="StackResourceDetail.PhysicalResourceId",
@@ -364,10 +431,15 @@ def cmd_start(cloud, args):
     waited = 0
     while True:  # an alarm that still rings from the node's last idle hour would set the group back to zero
         state = cloud.call("cloudwatch", "describe-alarms", "--alarm-names", alarm, query="MetricAlarms[0].StateValue")
-        if state != "ALARM" or args.force:
+        if state != "ALARM" or args.ignore_alarm:
             break
         if waited >= 45:
-            sys.exit(f"idle alarm {alarm} is still in ALARM after {waited} min: check it, or pass --force")
+            sys.exit(
+                f"idle alarm {alarm} is still in ALARM after {waited} min. While it is, its action sets the group back"
+                " to 0 every minute, so a node started now would be ended again. Find out why it still rings (aws"
+                " cloudwatch describe-alarm-history, the group's CPUUtilization) before starting;"
+                " --ignore-alarm skips this wait."
+            )
         print(f"  idle alarm {alarm} is still in ALARM from the last run; waiting for it to clear ({waited} min)")
         time.sleep(60)
         waited += 1
@@ -379,20 +451,55 @@ def cmd_stop(cloud, args):
 
 
 def cmd_reset(cloud, args):
-    """Delete a job's results (markers, status, logs and checkpoints), so that a node runs it from the beginning.
-    Removing only a marker would not do that: the job would resume from its newest stored checkpoint."""
+    """Delete a job's results (markers, status, logs and checkpoints), so that a node runs it from the beginning; or,
+    with --marker-only, only its DONE or FAILED marker, so that a node resumes it from its newest stored checkpoint.
+    Every name is checked before anything is deleted."""
     store = cloud.store()
-    for job in args.jobs:
-        if not job.startswith(("smoke_", "bench/")) and not args.real_run:
-            sys.exit(f"{job} is not a smoke or benchmark job: pass --real-run to delete the results of a real run")
+    named = [job.strip("/") for job in args.jobs]
+    for job in named:
+        if any(part in ("", ".", "..") for part in job.split("/")):
+            sys.exit(f"{job!r} is not a job name")
+    jobs = list(named)
+    if args.plan:
+        if not store.exists(f"specs/plans/{args.plan}.json"):
+            sys.exit(f"specs/plans/{args.plan}.json is not in the store")
+        jobs += [node.job_name(job) for job in plan_jobs(json.loads(store.read_text(f"specs/plans/{args.plan}.json")))]
+    jobs = list(dict.fromkeys(jobs))
+    if not jobs:
+        sys.exit("name the jobs to reset, or pass --plan")
+    real = [job for job in jobs if not is_disposable(job)]
+    if real and not (args.real_run or args.marker_only):
+        sys.exit(
+            f"not smoke or benchmark jobs: {', '.join(real)}. --marker-only clears only their markers, so that they"
+            " resume from their newest stored checkpoint; --real-run deletes their results, checkpoints included."
+        )
+    found = {}
+    for job in jobs:
         keys = store.list(f"results/{job}/")
-        weights = sum(key.endswith(".pth") for key in keys)
-        print(f"results/{job}/: {len(keys)} objects, {weights} of them checkpoints")
-        if args.yes and keys:
-            store.delete_dir(f"results/{job}")
-            print("  deleted")
+        if args.marker_only:
+            keys = [key for key in keys if key in (f"results/{job}/DONE", f"results/{job}/FAILED")]
+            print(f"results/{job}/: markers {', '.join(os.path.basename(key) for key in keys) or 'none'}")
+        else:
+            weights = sum(key.endswith(".pth") for key in keys)
+            print(f"results/{job}/: {len(keys)} objects, {weights} of them checkpoints")
+        found[job] = keys
+    empty = [job for job in named if not found[job]]
+    if empty:
+        sys.exit(
+            f"nothing to reset for {', '.join(empty)}: check the names (`status` lists the jobs). Nothing deleted."
+        )
     if not args.yes:
         print("nothing deleted: pass --yes. Reset a job only while no node is running it.")
+        return
+    for job, keys in found.items():
+        if not keys:
+            continue
+        if args.marker_only:
+            for key in keys:
+                store.delete(key)
+        else:
+            store.delete_dir(f"results/{job}")
+        print(f"  results/{job}/: deleted")
 
 
 def cmd_status(cloud, args):
@@ -413,10 +520,10 @@ def cmd_status(cloud, args):
         updated = ""
         if f"nodes/{name}/status.json" in node_keys:
             status = json.loads(store.read_text(f"nodes/{name}/status.json"))
-            updated = status["updated"]
+            updated = status.get("updated") or ""
             print(
-                f"node {name}: {status['state']}, plan {status['plan']}, stage {status['stage']}, updated {updated},"
-                f" {(status.get('instance') or {}).get('instance-id') or 'no instance id'}"
+                f"node {name}: {status.get('state')}, plan {status.get('plan')}, stage {status.get('stage')},"
+                f" updated {updated}, {(status.get('instance') or {}).get('instance-id') or 'no instance id'}"
             )
             if status.get("spot_interruption_notice"):
                 print(f"  Spot interruption notice: {status['spot_interruption_notice']}")
@@ -439,9 +546,9 @@ def cmd_status(cloud, args):
         if status.get("minutes_per_epoch"):
             pace = f" {status['minutes_per_epoch']} min per epoch, about {status['hours_left']} h left,"
         print(
-            f"{name}: {marker or status['state']}, epoch {facts.get('epoch')} of {status.get('last_epoch')},{pace}"
-            f" LR {facts.get('lr')}, launches {status['launches']}, newest stored checkpoint"
-            f" e{status.get('newest_stored_epoch')}, updated {status['updated']}"
+            f"{name}: {marker or status.get('state')}, epoch {facts.get('epoch')} of {status.get('last_epoch')},{pace}"
+            f" LR {facts.get('lr')}, launches {status.get('launches')}, newest stored checkpoint"
+            f" e{status.get('newest_stored_epoch')}, updated {status.get('updated')}"
         )
         for problem in status.get("problems") or []:
             print(f"  CHECK: {problem}")
@@ -456,7 +563,10 @@ def cmd_fetch(cloud, args):
         sys.exit(f"nothing under results/{args.job}/ in {store}")
     target = os.path.join(os.path.expanduser(args.to), args.job)
     store.download_dir(f"results/{args.job}/files", target)
-    wanted = [item.strip() for item in args.checkpoints.split(",") if item.strip()]
+    choice = args.checkpoints
+    if choice is None:  # a benchmark job has no checkpoints of its own
+        choice = "" if args.job.startswith("bench/") else "final"
+    wanted = [item.strip() for item in choice.split(",") if item.strip()]
     found = set()
     for key in store.list(f"results/{args.job}/checkpoints/"):
         name = os.path.basename(key)
@@ -480,9 +590,12 @@ def cmd_bench_plan(cloud, args):
     if not store.exists("tools/node/eval_per_sample.py"):
         sys.exit("tools/node/eval_per_sample.py is not in the store: run `stage --bench-tool <path>` first")
     specs = load_specs()
-    jobs = []
+    jobs, names = [], set()
     for item in args.items:
-        run, checkpoint, split = item.split(":")
+        parts = item.split(":")
+        if len(parts) != 3 or parts[2] not in ("val", "test"):
+            sys.exit(f"{item}: expected RUN:CHECKPOINT:SPLIT, with split val or test")
+        run, checkpoint, split = parts
         if run not in specs:
             sys.exit(f"{item}: no run spec named {run}")
         stored = store.list(f"results/{run}/checkpoints/")
@@ -494,13 +607,20 @@ def cmd_bench_plan(cloud, args):
             matches = [checkpoint] if store.exists(checkpoint) else []
         if not matches:
             sys.exit(f"{item}: no such checkpoint in the store (looked in results/{run}/checkpoints/)")
-        jobs.append({"bench": run, "checkpoint": matches[0], "split": split})
+        job = {"bench": run, "checkpoint": matches[0], "split": split}
+        if node.job_name(job) in names:  # two jobs of one name would share their folders
+            sys.exit(f"{item}: {node.job_name(job)} is already in the list")
+        names.add(node.job_name(job))
+        jobs.append(job)
     stages = [jobs[i : i + args.gpus] for i in range(0, len(jobs), args.gpus)]
     for stage in stages:
         for gpu, job in enumerate(stage):
             job["gpus"] = [gpu]
     plan = {"name": args.name, "description": "benchmarks", "gpus": args.gpus, "stages": stages}
-    node.check_plan(plan, specs)
+    try:
+        node.check_plan(plan, specs)
+    except ValueError as error:
+        sys.exit(str(error))
     store.write_text(f"specs/plans/{args.name}.json", json.dumps(plan, indent=2) + "\n")
     print(json.dumps(plan, indent=2))
     print(f"run it with: deploy-node <node> --plan {args.name} ..., then start <node>")
@@ -534,7 +654,8 @@ def main():
     deploy.add_argument("name")
     deploy.add_argument("--plan", required=True)
     deploy.add_argument("--instance-type", default="p5.48xlarge")
-    deploy.add_argument("--market", choices=("on-demand", "spot"), default="on-demand")
+    # no default: a re-deploy without it must not quietly turn a Spot node into an On-Demand one, or back
+    deploy.add_argument("--market", choices=("on-demand", "spot"), required=True)
     deploy.add_argument("--on-finish", choices=("scale_to_zero", "keep"), default="scale_to_zero")
     deploy.add_argument("--subnets", help="comma list of subnet ids (default: the VPC's public subnets)")
     deploy.add_argument(
@@ -549,13 +670,20 @@ def main():
 
     start = commands.add_parser("start", help="launch a node's instance")
     start.add_argument("name")
-    start.add_argument("--force", action="store_true", help="start although every job has a marker or the alarm rings")
+    start.add_argument(
+        "--force", action="store_true", help="start although every job has a marker, or another node runs one of them"
+    )
+    start.add_argument("--ignore-alarm", action="store_true", help="do not wait for a ringing idle alarm to clear")
     commands.add_parser("stop", help="terminate a node's instance").add_argument("name")
 
-    reset = commands.add_parser("reset", help="delete the results of smoke or benchmark jobs, to run them again")
-    reset.add_argument("jobs", nargs="+", metavar="JOB", help="e.g. smoke_sticks_fold2_cooldown")
+    reset = commands.add_parser("reset", help="delete a job's results, or only its marker, to run it again")
+    reset.add_argument("jobs", nargs="*", metavar="JOB", help="e.g. smoke_sticks_fold2_cooldown")
+    reset.add_argument("--plan", help="also every job of this plan (from the store)")
     reset.add_argument("--yes", action="store_true", help="delete; without it the command only counts")
-    reset.add_argument("--real-run", action="store_true", help="allow jobs that are not smoke_* or bench/*")
+    reset.add_argument("--real-run", action="store_true", help="allow deleting jobs that are not smoke_* or bench/*")
+    reset.add_argument(
+        "--marker-only", action="store_true", help="delete only DONE/FAILED, so that the job resumes (any job)"
+    )
 
     status = commands.add_parser("status", help="nodes and jobs, from the store")
     status.add_argument("--tail", action="store_true", help="show the last log lines of every job")
@@ -564,7 +692,7 @@ def main():
     fetch.add_argument("job")
     fetch.add_argument("--to", required=True)
     fetch.add_argument(
-        "--checkpoints", default="final", help="comma list of epochs, 'final', 'all' or '' (default: final)"
+        "--checkpoints", help="comma list of epochs, 'final', 'all' or '' (default: final; none for bench/ jobs)"
     )
 
     bench = commands.add_parser("bench-plan", help="write a plan that benchmarks checkpoints")

@@ -68,7 +68,9 @@ Parameters:
     Type: String
     Default: scale_to_zero
     AllowedValues: [scale_to_zero, keep]
-    Description: What the node does when its plan has ended. keep leaves it running for inspection - and billing.
+    Description: >-
+      What the node does when its plan has ended. keep leaves it running for inspection (and billing) until the idle
+      alarm sets the group to zero after IdleEvaluationPeriods x 5 minutes below IdleCpuPercent.
   IdleCpuPercent:
     Type: Number
     Default: 0.25
@@ -98,8 +100,9 @@ Resources:
         must:
           - IMDSv2 required
           - no key pair and no inbound access - use Session Manager
-          - if user data fails before the supervisor runs it sets the group to zero itself (through the AWS CLI or
-            boto3 - with neither on the image only the idle alarm ends the node)
+          - if user data fails before the supervisor runs it uploads its log and sets the group to zero itself
+            (through the AWS CLI or boto3 - with neither on the image only the idle alarm ends the node)
+          - the service waits for the instance-store mount after a reboot (ExecStartPre), not only at first boot
           - KillMode=mixed and a TimeoutStopSec above the supervisor's own 20 s job shutdown plus its uploads
         mutable: free-to-tune
     Properties:
@@ -148,19 +151,27 @@ Resources:
             set -uxo pipefail
             export AWS_DEFAULT_REGION=${AWS::Region} HOME=/root
             ASG=${AWS::StackName}-asg
+            # boto3 call with whichever python has it: the fallback when the AWS CLI is missing
+            boto() {
+              for py in python3 python3.11 python3.12; do $py -c "import boto3; boto3.$1" && return 0; done
+              return 1
+            }
             give_up() {
               echo "bootstrap failed at $(date -u +%FT%TZ): $1"
-              aws s3 cp /var/log/holotype-bootstrap.log s3://${BucketName}/nodes/${NodeName}/bootstrap_failed.log || true
+              aws s3 cp /var/log/holotype-bootstrap.log s3://${BucketName}/nodes/${NodeName}/bootstrap_failed.log \
+                || boto "client('s3').upload_file('/var/log/holotype-bootstrap.log', '${BucketName}', 'nodes/${NodeName}/bootstrap_failed.log')" \
+                || true
               if [ "${OnFinish}" = scale_to_zero ]; then
                 aws autoscaling set-desired-capacity --auto-scaling-group-name "$ASG" --desired-capacity 0 \
-                  || python3 -c "import boto3; boto3.client('autoscaling').set_desired_capacity(AutoScalingGroupName='$ASG', DesiredCapacity=0)"
+                  || boto "client('autoscaling').set_desired_capacity(AutoScalingGroupName='$ASG', DesiredCapacity=0)"
               fi
               exit 1
             }
             # Newer releases of the AMI may come without the AWS CLI, or with it under another name.
             if ! command -v aws && [ -x /usr/local/bin/aws2 ]; then ln -sf /usr/local/bin/aws2 /usr/local/bin/aws; fi
             if ! command -v aws; then
-              cd /tmp && curl -sSfo awscliv2.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \
+              cd /tmp && curl -sSf --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 -o awscliv2.zip \
+                https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \
                 && { unzip -q awscliv2.zip || python3 -m zipfile -e awscliv2.zip .; } && chmod -R a+x aws && ./aws/install
               cd /
             fi
@@ -186,6 +197,15 @@ Resources:
             HOLOTYPE_ON_FINISH=${OnFinish}
             EOF
             sed -i 's/^ *//' /etc/holotype-node.env
+            # User data runs at the first boot only. After a reboot the service waits for the instance store itself.
+            cat > /opt/holotype/node/wait_work.sh <<'EOF'
+            #!/bin/sh
+            case "$HOLOTYPE_WORK" in
+            /opt/dlami/nvme/*)
+            for i in $(seq 60); do mountpoint -q /opt/dlami/nvme && exit 0; sleep 5; done
+            echo "no /opt/dlami/nvme mount after 300 s"; exit 1;;
+            esac
+            EOF
             cat > /etc/systemd/system/holotype-node.service <<'EOF'
             [Unit]
             Description=Holotype node supervisor
@@ -194,6 +214,8 @@ Resources:
 
             [Service]
             EnvironmentFile=/etc/holotype-node.env
+            ExecStartPre=/bin/sh /opt/holotype/node/wait_work.sh
+            TimeoutStartSec=400
             ExecStart=/usr/bin/python3 -u /opt/holotype/node/holotype_node.py --store ${!HOLOTYPE_STORE} --node ${!HOLOTYPE_NODE} --plan ${!HOLOTYPE_PLAN} --work ${!HOLOTYPE_WORK} --asg ${!HOLOTYPE_ASG} --on-finish ${!HOLOTYPE_ON_FINISH} --log-file /var/log/holotype-node.log --log-file /var/log/holotype-bootstrap.log
             StandardOutput=append:/var/log/holotype-node.log
             StandardError=append:/var/log/holotype-node.log
@@ -220,11 +242,13 @@ Resources:
           (set-desired-capacity 1), and the node ends it (set-desired-capacity 0). An update of a stopped node
           starts nothing. An update of a running node is another matter - a new plan or image applies to the next
           instance, which after a Spot interruption is the replacement, and a change of market or subnets makes
-          the group replace the running instance. The maintenance policy makes any such replacement terminate
-          first and launch second, so that two instances never run the same plan.
+          the group replace the running instance. With the maintenance policy no two instances are ever in service
+          at once. The replacement may be provisioned while the old instance terminates (a Spot interruption always
+          works that way), which is safe - the old supervisor's stop path ends within TimeoutStopSec, long before
+          a replacement has booted and restored its environment.
         must:
           - MaxSize 1 - a second instance would run the same plan against the same results
-          - InstanceMaintenancePolicy 0 to 100 percent - never launch a replacement before the old instance is gone
+          - InstanceMaintenancePolicy 0 to 100 percent - never two instances in service at once
           - the name must stay <stack name>-asg (user data and the node role's policy rely on it)
         mutability:
           AutoScalingGroupName: must-never-change

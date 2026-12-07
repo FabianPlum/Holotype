@@ -47,8 +47,11 @@ KEEP_LOCAL_CHECKPOINTS = 2
 SETTLE_SECONDS = 20  # a checkpoint of a live job is uploaded once it has not changed for this long
 MAX_RESTARTS = 2  # relaunches without a new checkpoint before a job is marked FAILED
 STALL_MINUTES = 45  # a live job whose log has not grown for this long is killed and relaunched
+BENCH_STALL_MINUTES = 120  # the same for a benchmark, whose loop prints nothing (mouse test sets: ~30 min)
 MAX_SUPERVISION_ERRORS = 20  # failed looks at a job in a row (store unreachable, ...) before an ended job is given up
 COMMAND_TIMEOUT = 3600  # seconds after which a helper command (aws, tar, ...) counts as hung
+RETRY_TRIES, RETRY_SECONDS = 6, 60  # store calls outside the looks at jobs, and the final scale-to-zero
+SPOT_NOTICE_SECONDS = 600  # a Spot notice this old on an instance that is still running is taken back
 # GPU memory of the ViT-L models in fp32, measured on H100: base + per image in the per-GPU batch (spec document).
 GPU_MEM_BASE_GIB, GPU_MEM_PER_IMAGE_GIB = 7.25, 0.325
 GPU_MEM_HEADROOM = 0.9
@@ -173,6 +176,12 @@ class LocalStore:
     def delete_dir(self, prefix):
         shutil.rmtree(self._path(prefix), ignore_errors=True)
 
+    def delete(self, key):
+        try:
+            os.remove(self._path(key))
+        except FileNotFoundError:
+            pass
+
     def list(self, prefix):
         base = self._path(prefix)
         found = []
@@ -188,7 +197,7 @@ class LocalStore:
     def download(self, key, path):
         self._copy(self._path(key), path)
 
-    def upload(self, path, key):
+    def upload(self, path, key, sha256=None):  # no digest recorded: a local file can be hashed where it lies
         self._copy(path, self._path(key))
 
     def read_text(self, key):
@@ -249,9 +258,19 @@ class S3Store:
         command = self.aws + ["s3api", "head-object", "--bucket", self.bucket, "--key", self._key(key)]
         return int(run(command + ["--query", "ContentLength", "--output", "text"]))
 
+    def stored_sha256(self, key):
+        """The sha256 recorded with the object at upload, or None (older uploads have none)."""
+        command = self.aws + ["s3api", "head-object", "--bucket", self.bucket, "--key", self._key(key)]
+        value = run(command + ["--query", "Metadata.sha256", "--output", "text"]).strip()
+        return None if value in ("", "None") else value
+
     def delete_dir(self, prefix):
         """Workstation only: the nodes' role has no permission to delete."""
         run(self.aws + ["s3", "rm", self._url(prefix.rstrip("/") + "/"), "--recursive", "--only-show-errors"])
+
+    def delete(self, key):
+        """Workstation only, as delete_dir."""
+        run(self.aws + ["s3", "rm", self._url(key), "--only-show-errors"])
 
     def list(self, prefix):
         command = self.aws + ["s3api", "list-objects-v2", "--bucket", self.bucket, "--prefix", self._key(prefix)]
@@ -263,8 +282,9 @@ class S3Store:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         run(self.aws + ["s3", "cp", self._url(key), path, "--only-show-errors"], timeout=self.timeout)
 
-    def upload(self, path, key):
-        run(self.aws + ["s3", "cp", path, self._url(key), "--only-show-errors"], timeout=self.timeout)
+    def upload(self, path, key, sha256=None):
+        metadata = ["--metadata", f"sha256={sha256}"] if sha256 else []
+        run(self.aws + ["s3", "cp", path, self._url(key), "--only-show-errors"] + metadata, timeout=self.timeout)
 
     def read_text(self, key):
         return run(self.aws + ["s3", "cp", self._url(key), "-"])
@@ -486,9 +506,25 @@ def health_problems(facts, expect_resume, world_size, expect_first_lr=None, expe
 
 
 def tail_lines(text, count=6):
-    """The last lines of a log that are not progress bars (tqdm: "Epoch 601:  90%|####    | 36/40 [...]")."""
-    lines = [line.strip() for line in text.replace("\r", "\n").splitlines()]
-    return [line[:300] for line in lines if line and not re.search(r"\d+%\|", line)][-count:]
+    """The last lines of a log without its progress bars (tqdm: "Epoch 601:  90%|####    | 36/40 [...]"). Text
+    printed onto an open bar ("...it/s, loss=0.1]Warning: ...") is kept."""
+    lines = [re.sub(r"^.*\d+%\|[^\]]*\]", "", line.strip()).strip() for line in text.replace("\r", "\n").splitlines()]
+    return [line[:300] for line in lines if line][-count:]
+
+
+def marked_processes(marker):
+    """{pid: process_start(pid)} of the processes whose environment holds HOLOTYPE_LAUNCH=<marker>: what a launch
+    started, including workers that no longer have the launcher as an ancestor."""
+    wanted, found = b"\0" + f"HOLOTYPE_LAUNCH={marker}".encode() + b"\0", {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/environ", "rb") as f:
+                    if wanted in b"\0" + f.read() + b"\0":
+                        found[int(entry)] = process_start(entry)
+            except OSError:
+                pass
+    return found
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -518,6 +554,12 @@ class Job:
         self.uploaded, self.seen = set(), {}
         self.log_size, self.log_grew = 0, time.time()
         self.facts, self.problems, self.pace = {}, [], []
+        self.earlier = []  # how earlier launches ended, kept as problems: a job that is relaunched is not healthy
+        overrides = job.get("overrides") or {}
+        if "training.num_epochs" in overrides:  # a smoke job: its own last epoch, not the real run's
+            self.last_epoch = overrides["training.num_epochs"] - 1
+        else:
+            self.last_epoch = spec.get("last_epoch")
 
     @property
     def active(self):
@@ -548,6 +590,8 @@ class Job:
             return
         stored = self.stored_checkpoints()
         self.uploaded = {os.path.basename(key) for key in stored}
+        if not stored and self.launches == 0:
+            self.set_aside_local_results()
         newest = newest_checkpoint(stored)
         self.expect_first_lr = self.expect_first_backbone_lr = None
         if newest:
@@ -577,6 +621,30 @@ class Job:
         with open(os.path.join(self.dir, "config.json"), "w") as f:
             json.dump(config, f, indent=2)
 
+    def set_aside_local_results(self):
+        """The store holds nothing of this run, so local checkpoints are an earlier run's (a work directory reused
+        after `reset`, on a dry run): uploaded now, they would pass for this run's. Moved aside, not deleted - after
+        a supervisor restart they could be the only copy of a few epochs."""
+        found = glob.glob(os.path.join(self.dir, "checkpoints*")) + glob.glob(os.path.join(self.dir, "resume"))
+        if found:
+            aside = os.path.join(self.dir, f"stale_{now().replace(':', '')}")
+            os.makedirs(aside)
+            for path in found:
+                os.rename(path, os.path.join(aside, os.path.basename(path)))
+            log(f"{self.name}: the store has no checkpoint of this run; local {[os.path.basename(p) for p in found]}"
+                f" moved to {aside}")  # fmt: skip
+
+    def unsaved(self):
+        """Whether the node holds a periodic checkpoint or final model of this run that the store does not."""
+        if not self.is_train:
+            return False
+        names = {os.path.basename(path) for path in glob.glob(os.path.join(self.dir, "checkpoints*", "*.pth"))}
+        return any(
+            name not in self.uploaded
+            for name in names
+            if name == "final_model.pth" or checkpoint_epoch(name) is not None
+        )
+
     def command(self):
         python = self.node.python
         if self.is_train:
@@ -594,7 +662,11 @@ class Job:
 
     def launch(self):
         self.state = "starting"  # until the process runs: a failure below is tried again at the next look
+        if self.node.leaving:  # nothing new once the node is going away; stop_jobs records the job as interrupted
+            return
         self.prepare()
+        if self.node.leaving:
+            return
         self.launches += 1
         self.log_path = os.path.join(
             self.dir, "logs", f"{os.path.basename(self.name)}_{now().replace(':', '')}_launch{self.launches}.log"
@@ -606,6 +678,7 @@ class Job:
             HF_HUB_OFFLINE="1",
             PYTHONUNBUFFERED="1",
             PATH=os.path.dirname(self.node.python) + os.pathsep + environment.get("PATH", ""),
+            HOLOTYPE_LAUNCH=self.marker(),  # inherited by every process of the launch, see kill()
         )
         environment.update(self.node.extra_env)
         command = self.command()
@@ -624,6 +697,9 @@ class Job:
         self.log_size, self.log_grew, self.pace = 0, time.time(), []
         log(f"{self.name}: launch {self.launches}, resume {self.resume}, log {self.log_path}")
 
+    def marker(self):
+        return f"{os.getpid()}/{self.name}/{self.launches}"
+
     def signal_stop(self):
         """Ask the job to end, without waiting for it."""
         if not self.ended():
@@ -635,7 +711,8 @@ class Job:
 
     def kill(self, wait=20):
         """End the job: SIGTERM to the launcher, SIGKILL after `wait` seconds, and SIGKILL to whatever it started
-        that is still there (torchrun's workers outlive a launcher that was killed)."""
+        that is still there (torchrun's workers outlive a launcher that was killed). What it started is what the
+        looks saw below the launcher, plus every process that carries this launch's marker."""
         self.signal_stop()
         if not self.ended():
             try:
@@ -646,6 +723,8 @@ class Job:
                     self.proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     log(f"{self.name}: process {self.proc.pid} did not end")
+        if self.proc is not None:
+            self.family.update(marked_processes(self.marker()))
         for pid, (_parent, started) in self.family.items():
             if (process_start(pid) or (None, None))[1] == started:  # still the same process, not a reused id
                 try:
@@ -708,7 +787,8 @@ class Job:
             (first_time, first_epochs), (last_time, last_epochs) = self.pace[0], self.pace[-1]
             if last_epochs > first_epochs:  # between looks at the log, so coarse for the first few epochs
                 minutes = (last_time - first_time) / 60 / (last_epochs - first_epochs)
-                left = max(self.spec.get("last_epoch", self.facts["epoch"]) - self.facts["epoch"], 0)
+                last = self.last_epoch if self.last_epoch is not None else self.facts["epoch"]
+                left = max(last - self.facts["epoch"], 0)
                 pace = {"minutes_per_epoch": round(minutes, 2), "hours_left": round(minutes * left / 60, 1)}
         status = {
             "job": self.name,
@@ -719,10 +799,10 @@ class Job:
             "restarts_without_progress": self.restarts,
             "resume": self.resume,
             "newest_stored_epoch": self.progress if self.progress >= 0 else None,
-            "last_epoch": self.spec.get("last_epoch"),
+            "last_epoch": self.last_epoch,
             **pace,
             "facts": self.facts,
-            "problems": self.problems + ([note] if note else []),
+            "problems": self.earlier + self.problems + ([note] if note and note not in self.problems else []),
             "log": os.path.basename(self.log_path) if self.log_path else None,
             "log_tail": tail_lines(text),
         }
@@ -746,14 +826,15 @@ class Job:
         if self.is_train:  # once the node is going away, do not wait for a checkpoint to settle
             self.upload_checkpoints(settled=bool(self.node.leaving))
         size = os.path.getsize(self.log_path)
+        limit = STALL_MINUTES if self.is_train else BENCH_STALL_MINUTES
         if size != self.log_size:
             self.log_size, self.log_grew = size, time.time()
-        elif code is None and time.time() - self.log_grew > STALL_MINUTES * 60:
-            log(f"{self.name}: log silent for {STALL_MINUTES} min, killing the job")
+        elif code is None and time.time() - self.log_grew > limit * 60:
+            log(f"{self.name}: log silent for {limit} min, killing the job")
             self.kill()
             code = self.proc.poll()
-        if code is None:
-            self.family = descendants(self.proc.pid)
+        if code is None:  # added to, not replaced: a launcher that dies during a look leaves its workers orphaned
+            self.family.update(descendants(self.proc.pid))
             return
         self.finish(code)
 
@@ -801,6 +882,8 @@ class Job:
             self.sync(state="interrupted")
             self.state = "interrupted"
         else:
+            if len(self.earlier) < self.launches:  # once per launch, also when recording it is tried again
+                self.earlier.append(f"launch {self.launches} ended with {reason} (newest stored epoch {self.progress})")
             self.sync(state="starting")
             self.launch()
 
@@ -858,6 +941,7 @@ class Node:
         self.jobs = []
         self.stage = None
         self.stop = self.spot_notice = self.error = None
+        self.spot_notice_seen, self.smi_hung = 0, False
         self.instance = {}
         self.started = now()
 
@@ -912,9 +996,9 @@ class Node:
             archive = os.path.join(self.work, "env.tar")
             if os.path.exists(self.python):
                 log("conda environment already on the node")
-            elif self.store.exists(key):
+            elif self.retried(f"looking for {key}", lambda: self.store.exists(key)):
                 log(f"conda environment from {key}")
-                self.store.download(key, archive)
+                self.retried(f"downloading {key}", lambda: self.store.download(key, archive))
                 run(["tar", "-xf", archive, "-C", os.path.dirname(ENV_PREFIX)])
                 os.remove(archive)
             else:
@@ -922,7 +1006,7 @@ class Node:
                 self.build_env(spec)
                 self.check_env(0)
                 run(["tar", "-cf", archive, "-C", os.path.dirname(ENV_PREFIX), os.path.basename(ENV_PREFIX)])
-                self.store.upload(archive, key)
+                self.retried(f"uploading {key}", lambda: self.store.upload(archive, key))
                 os.remove(archive)
                 log(f"conda environment cached as {key}")
         self.check_env(gpus_needed)
@@ -979,11 +1063,25 @@ class Node:
         open(os.path.join(self.hf_home, ".complete"), "w").close()
 
     def gpu_report(self):
-        query = "index,name,memory.total,memory.used,utilization.gpu"
-        try:
-            return run(["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"]).strip().splitlines()
-        except (RuntimeError, OSError):
+        """nvidia-smi's view of the GPUs, or [] if it fails. A faulted GPU can hang nvidia-smi in uninterruptible
+        sleep, which subprocess.run would wait on even after a timeout; so it is killed without waiting, and not
+        asked again on this node."""
+        if self.smi_hung:
             return []
+        query = "index,name,memory.total,memory.used,utilization.gpu"
+        command = ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"]
+        try:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return []
+        try:
+            output, _ = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            self.smi_hung = True
+            log("nvidia-smi did not answer within 30 s: a GPU may have faulted; not asked again")
+            return []
+        return output.strip().splitlines() if process.returncode == 0 else []
 
     # -- the plan -----------------------------------------------------------------------------------------------
 
@@ -1035,24 +1133,28 @@ class Node:
             key: self.metadata(key) for key in ("instance-id", "instance-type", "placement/availability-zone")
         }
         self.instance["lifecycle"] = self.metadata("instance-life-cycle")
-        self.fetch_tools()
-        plan = json.loads(self.store.read_text(f"specs/plans/{self.plan_name}.json"))
-        names = {job.get("run") or job["bench"] for stage in plan["stages"] for job in stage}
-        specs = {name: json.loads(self.store.read_text(f"specs/runs/{name}.json")) for name in sorted(names)}
+
+        def read_plan():
+            self.fetch_tools()
+            plan = json.loads(self.store.read_text(f"specs/plans/{self.plan_name}.json"))
+            names = {job.get("run") or job["bench"] for stage in plan["stages"] for job in stage}
+            return plan, {name: json.loads(self.store.read_text(f"specs/runs/{name}.json")) for name in sorted(names)}
+
+        plan, specs = self.retried("reading the tools, plan and specs", read_plan)
         check_plan(plan, specs)
-        self.write_status("preparing")
+        refresh = lambda: self.attempt("writing the node status", lambda: self.write_status("preparing"))  # noqa: E731
+        refresh()  # each step can take many minutes: keep the store's copy of the log current
         self.ensure_env(plan["gpus"] if plan["stages"] else 0)
         memory = [float(line.split(",")[2]) / 1024 for line in self.gpu_report()]
         if plan["stages"] and memory:
             check_plan(dict(plan, gpu_mem_gib=min(memory)), specs)  # against the GPUs actually here
-        refresh = lambda: self.attempt("writing the node status", lambda: self.write_status("preparing"))  # noqa: E731
-        refresh()  # each step can take many minutes: keep the store's copy of the log current
+        refresh()
         commits = sorted({spec["commit"] for spec in specs.values()}) or plan.get("prepare_commits", [])
         if commits:
-            self.ensure_weights(commits[0])
+            self.retried("the ViT-L weights", lambda: self.ensure_weights(commits[0]))
             refresh()
         for reference in plan.get("verify_inputs", []):
-            self.ensure_input(reference)
+            self.retried(f"inputs/{reference}", lambda: self.ensure_input(reference))
             refresh()
         failed = False
         for index, stage in enumerate(plan["stages"]):
@@ -1062,16 +1164,25 @@ class Node:
             jobs = [Job(self, job, specs[job.get("run") or job["bench"]]) for job in stage]
             self.jobs += jobs
             for job in jobs:
-                if self.store.exists(f"{job.results}/DONE"):
+                marker = self.retried(
+                    f"{job.name}: looking for its marker",
+                    lambda: next((m for m in ("DONE", "FAILED") if self.store.exists(f"{job.results}/{m}")), None),
+                )
+                if marker == "DONE":
                     job.state = "done"
                     log(f"{job.name}: already DONE in the store")
-                elif self.store.exists(f"{job.results}/FAILED"):
+                elif marker == "FAILED":
                     job.state = "failed"
-                    log(f"{job.name}: marked FAILED in the store; `holotype_aws.py reset` clears it to run it again")
+                    log(
+                        f"{job.name}: marked FAILED in the store. `holotype_aws.py reset --marker-only` lets it resume"
+                        " from its newest stored checkpoint; `reset` (with --real-run for a real run) starts it over"
+                    )
                 else:
                     job.state = "starting"
             self.supervise(jobs)
-            if self.leaving:
+            # stopped: a job is still open, so a replacement must carry on. A stage that ended in the notice window
+            # goes on to the next stage's check above, or, as the last one, ends the plan normally.
+            if self.leaving and any(job.state not in ("done", "failed") for job in jobs):
                 return "stopped"
             failed = failed or any(job.state == "failed" for job in jobs)
         return "failed" if failed else "finished"
@@ -1087,7 +1198,9 @@ class Node:
         except Exception:
             job.errors += 1
             log(f"{job.name}: look {job.errors} in a row failed:\n{traceback.format_exc(limit=4)}")
-            if job.errors >= MAX_SUPERVISION_ERRORS and job.ended():
+            # A job whose results are still only on this node is never given up: once the node is gone, so are they.
+            # If the store stays away, the idle alarm bounds the cost.
+            if job.errors >= MAX_SUPERVISION_ERRORS and job.ended() and not job.unsaved():
                 job.give_up(f"{job.errors} looks in a row failed; see the supervisor's log")
 
     def attempt(self, what, action):
@@ -1095,6 +1208,19 @@ class Node:
             action()
         except Exception:
             log(f"{what} failed:\n{traceback.format_exc(limit=4)}")
+
+    def retried(self, what, action):
+        """action(), tried again RETRY_TRIES times RETRY_SECONDS apart if a store call or command fails or hangs
+        (RuntimeError, timeout). Anything else, such as a JobError, and the last failure propagate."""
+        for attempt in range(1, RETRY_TRIES + 1):
+            try:
+                return action()
+            except (RuntimeError, subprocess.TimeoutExpired):
+                if attempt == RETRY_TRIES or self.leaving:
+                    raise
+                log(f"{what}: try {attempt} of {RETRY_TRIES} failed, again in {RETRY_SECONDS} s:\n"
+                    f"{traceback.format_exc(limit=2)}")  # fmt: skip
+                self.pause(RETRY_SECONDS)
 
     def pause(self, seconds):
         """Sleep, but notice a stop signal within a second (time.sleep goes on sleeping after a handled signal)."""
@@ -1110,7 +1236,10 @@ class Node:
                 self.spot_notice = self.metadata("spot/instance-action")
                 if self.spot_notice:
                     log(f"Spot interruption notice: {self.spot_notice}; saving every complete checkpoint now")
-                    last_sync = 0
+                    last_sync, self.spot_notice_seen = 0, time.time()
+            elif time.time() - self.spot_notice_seen > SPOT_NOTICE_SECONDS:  # no new launches while it stands
+                log(f"Spot notice {self.spot_notice}: still running {SPOT_NOTICE_SECONDS} s later, carrying on")
+                self.spot_notice = None
             for job in jobs:
                 if not self.stop:
                     self.look(job)
@@ -1138,10 +1267,11 @@ class Node:
                 job.save_what_exists(state)
 
     def scale_to_zero(self):
+        """Set the group to zero, retried; raises if every try failed."""
         if self.on_finish == "scale_to_zero" and self.asg:
             log(f"setting the desired capacity of {self.asg} to 0")
             command = ["aws", "autoscaling", "set-desired-capacity", "--auto-scaling-group-name", self.asg]
-            run(command + ["--desired-capacity", "0"], timeout=120)
+            self.retried("scaling the group to zero", lambda: run(command + ["--desired-capacity", "0"], timeout=120))
 
 
 def main(argv=None):
@@ -1180,7 +1310,12 @@ def main(argv=None):
     node.attempt("writing the node status", lambda: node.write_status(outcome))
     log(f"plan {node.plan_name}: {outcome}")
     if outcome != "stopped":  # stopped: the instance is going away or a person is taking over
-        node.attempt("scaling the group to zero", node.scale_to_zero)
+        try:
+            node.scale_to_zero()
+        except Exception:
+            # 1: the service unit runs the supervisor again; it finds the plan ended and tries this again
+            log(f"scaling the group to zero failed:\n{traceback.format_exc(limit=4)}")
+            return 1
     # 3 = the plan ended but not cleanly; the service unit does not restart on it (it would only repeat the ending)
     return 0 if outcome in ("finished", "stopped") else 3
 

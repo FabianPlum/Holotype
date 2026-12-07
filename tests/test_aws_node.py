@@ -25,6 +25,7 @@ def _load(kind):
 
 
 SPECS, PLANS, CONFIGS = _load("runs"), _load("plans"), _load("configs")
+SCALE_TO_ZERO = hn.Node.scale_to_zero  # the real one, for tests that replaced it
 
 
 def test_shipped_plans_keep_the_samples_per_step_and_fit_the_gpus():
@@ -145,15 +146,25 @@ def test_health_checks_read_both_trainers_logs():
     fresh = MULTIVIEW_LOG.replace("Resuming training from epoch 600 (checkpoint was at epoch 599)\n", "")
     assert "no 'Resuming training from epoch' line" in hn.health_problems(hn.parse_log(fresh), 600, 4, 1e-05)[0]
 
-    # the status shows the last lines that say something, not the tail of a progress bar
+    # the status shows the last lines that say something, not the tail of a progress bar, but keeps what was
+    # printed onto an open bar
     assert hn.tail_lines(MULTIVIEW_LOG + "Epoch 602:  90%|####    | 36/40 [00:10<00:01,  3.1it/s]\r", 1) == [
         "LR (curriculum): 1.00e-05"
+    ]
+    glued = (
+        "Epoch 602:  75%|###  | 30/40 [00:30<00:10,  1.0it/s, loss=0.0001, kp2d=0.0010]Warning: non-finite gradients"
+    )
+    assert hn.tail_lines(MULTIVIEW_LOG + glued + "\n", 2) == [
+        "LR (curriculum): 1.00e-05",
+        "Warning: non-finite gradients",
     ]
 
 
 FAKE_TRAINER = '''
 """Stands in for a trainer: writes a checkpoint per epoch, dies once after its second epoch, then finishes.
 FAKE_TRAINER=hang: stays in its first epoch with a worker in a session of its own, as torchrun's are.
+FAKE_TRAINER=orphan: starts such a worker, then the launcher dies at once and leaves it behind.
+FAKE_TRAINER=diverge: reports divergence after its first epoch and exits.
 FAKE_TRAINER=fail_after_final: exits with an error after the final model is written."""
 import argparse, json, os, subprocess, sys, time, zipfile
 
@@ -170,10 +181,17 @@ out = config["output"]["checkpoint_dir"] + "_fold2"
 os.makedirs(out, exist_ok=True)
 mode = os.environ.get("FAKE_TRAINER")
 print(f"Resuming training from epoch {start} (checkpoint was at epoch {start - 1})")
+if mode == "orphan":
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+    with open(os.path.join(out, f"orphan_{os.getpid()}.pid"), "w") as f:
+        f.write(str(worker.pid))
+    os._exit(1)
 for epoch in range(start, config["training"]["num_epochs"]):
     print(f"Epoch {epoch} Summary:\\n  LR (curriculum): 1.00e-05", flush=True)
     with zipfile.ZipFile(os.path.join(out, f"checkpoint_epoch_{epoch:04d}.pth"), "w") as archive:
         archive.writestr("epoch", str(epoch))
+    if mode == "diverge":
+        sys.exit("Training diverged: loss is NaN")
     if epoch == 601 and start == 600:
         with open(os.path.join(out, "checkpoint_epoch_0602.pth"), "wb") as cut_off:
             cut_off.write(b"PK half a checkpoint")
@@ -250,9 +268,11 @@ def test_a_killed_job_resumes_from_the_newest_complete_checkpoint_in_the_store(t
     results = store / "results" / "run"
     stored = sorted(os.listdir(results / "checkpoints"))
     assert stored == [f"checkpoint_epoch_060{e}.pth" for e in range(4)] + ["final_model.pth"]  # no cut-off e602 copy
-    assert json.loads((results / "DONE").read_text())["launches"] == 2
+    marker = json.loads((results / "DONE").read_text())
     status = json.loads((results / "status.json").read_text())
-    assert (status["state"], status["facts"]["resumed_at"], status["problems"]) == ("done", 602, [])
+    assert (status["state"], status["facts"]["resumed_at"], marker["launches"]) == ("done", 602, 2)
+    relaunch = ["launch 1 ended with exit code 1 (newest stored epoch 601)"]  # a relaunch is never silent
+    assert status["problems"] == marker["problems"] == relaunch
     logs = sorted(os.listdir(results / "files" / "logs"))
     assert len(logs) == 2 and "killed" in (results / "files" / "logs" / logs[0]).read_text()
     kept = os.listdir(work / "runs" / "run" / "checkpoints_fold2")  # the node keeps the newest and what it resumed from
@@ -316,6 +336,68 @@ def test_a_stopped_node_saves_its_work_and_leaves_the_plan_open(tmp_path, monkey
     status = json.loads((results / "status.json").read_text())
     assert (status["state"], status["facts"]["resumed_at"]) == ("done", 601)
     assert "final_model.pth" in os.listdir(results / "checkpoints") and scaled == ["n"]
+
+
+def test_a_spot_notice_turns_a_trainer_exit_into_an_interruption(tmp_path, monkeypatch):
+    """After the notice the instance is going away: a trainer that ends then is not relaunched, not marked, and the
+    group keeps its capacity so that a replacement resumes the run."""
+    store, _, arguments, _ = _node(tmp_path, monkeypatch)
+    results = store / "results" / "run"
+    scaled, asked = [], []
+    monkeypatch.setattr(hn.Node, "scale_to_zero", lambda self: scaled.append(self.name))
+
+    def metadata(self, path):  # the notice arrives right after the first launch
+        if path != "spot/instance-action":
+            return None
+        asked.append(path)
+        return '{"action": "terminate"}' if len(asked) > 1 else None
+
+    monkeypatch.setattr(hn.Node, "metadata", metadata)
+    monkeypatch.setattr(hn, "SPOT_NOTICE_SECONDS", 10)  # a relaunch that waits for the notice to lapse fails, not hangs
+    assert hn.main(arguments) == 0
+    status = json.loads((results / "status.json").read_text())
+    assert (status["state"], status["launches"]) == ("interrupted", 1)
+    assert not (results / "DONE").exists() and not (results / "FAILED").exists() and scaled == []
+    assert sorted(os.listdir(results / "checkpoints")) == ["checkpoint_epoch_0600.pth", "checkpoint_epoch_0601.pth"]
+    assert json.loads((store / "nodes" / "n" / "status.json").read_text())["state"] == "stopped"
+
+
+def test_divergence_fails_at_once_and_a_dead_launcher_leaves_no_workers(tmp_path, monkeypatch):
+    store, work, arguments, _ = _node(tmp_path, monkeypatch)
+    results = store / "results" / "run"
+    monkeypatch.setattr(hn.Node, "scale_to_zero", lambda self: None)
+
+    # the trainer stopped itself as diverged: FAILED after one launch, reported once
+    assert hn.main(arguments + ["--env", "FAKE_TRAINER=diverge"]) == 3
+    failed = json.loads((results / "FAILED").read_text())
+    assert (failed["launches"], failed["reason"]) == (1, "the trainer stopped itself: training diverged")
+    assert json.loads((results / "status.json").read_text())["problems"] == [failed["reason"]]
+
+    # A launcher that dies at once leaves a worker in a session of its own, which no look sees below it. Three such
+    # launches without a checkpoint fail the job; every worker is gone. A failed scale-to-zero ends the supervisor
+    # with 1, which the service unit restarts.
+    (results / "FAILED").unlink()
+    run, refused = hn.run, []
+
+    def no_autoscaling(command, **kwargs):
+        if command[0] == "aws":
+            refused.append(command)
+            raise RuntimeError("the autoscaling endpoint did not answer")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(hn, "run", no_autoscaling)
+    monkeypatch.setattr(hn.Node, "scale_to_zero", SCALE_TO_ZERO)
+    monkeypatch.setattr(hn, "RETRY_TRIES", 2)
+    monkeypatch.setattr(hn, "RETRY_SECONDS", 0)
+    assert hn.main(arguments + ["--env", "FAKE_TRAINER=orphan", "--asg", "group"]) == 1
+    assert len(refused) == 2  # tried again before giving the ending back to the service unit
+    assert json.loads((results / "FAILED").read_text())["launches"] == 3
+    orphans = glob.glob(str(work / "runs" / "run" / "checkpoints_fold2" / "orphan_*.pid"))
+    assert len(orphans) == 3
+    deadline = time.time() + 10
+    while not all(_gone(int(open(p).read())) for p in orphans) and time.time() < deadline:
+        time.sleep(0.05)
+    assert all(_gone(int(open(p).read())) for p in orphans)
 
 
 def test_the_benchmark_wrapper_reaches_the_split_function_of_either_code_generation(tmp_path):
