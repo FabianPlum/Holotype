@@ -542,11 +542,18 @@ def check_resume_samples_per_step(stored, current, log=print):
     purpose is legitimate.
     """
     if not stored:
-        log(
+        message = (
             "Checkpoint does not record its samples per optimizer step (written before the single-view trainer"
             " accumulated gradients: its run stepped after every mini-batch, i.e. batch_size x number of GPUs)."
             f" This run: {_describe_step(current)}"
         )
+        if current["gradient_accumulation_steps"] > 1:
+            message = (
+                f"WARNING: {message}. That is {current['gradient_accumulation_steps']} mini-batches per step where the"
+                " checkpoint's run took one: unless batch_size or the number of GPUs was reduced by that factor, the"
+                " samples per optimizer step change on this resume (set gradient_accumulation_steps to 1 to keep them)."
+            )
+        log(message)
     elif _samples_per_step(stored) != _samples_per_step(current):
         log(
             f"WARNING: samples per optimizer step change on this resume: {_describe_step(stored)} in the checkpoint,"
@@ -2775,9 +2782,7 @@ if __name__ == "__main__":
         print(f"Launching multi-GPU training on {args.num_gpus} GPUs (using mp.spawn)...")
         print(f"Master port: {master_port}")
         print(f"Batch size per GPU: {args.batch_size if args.batch_size else 'from config'}")
-        print(
-            f"Total effective batch size: {args.batch_size * args.num_gpus if args.batch_size else 'config_batch_size * num_gpus'}"
-        )
+        # Rank 0 prints the effective batch size (batch_size x gradient_accumulation_steps x world_size) in main()
 
         # Launch multi-GPU training using spawn
         mp.spawn(

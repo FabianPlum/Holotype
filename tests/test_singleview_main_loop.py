@@ -12,6 +12,7 @@ as on one larger batch, and a resume says whether its samples per optimizer step
 import copy
 import json
 import random
+import re
 from types import SimpleNamespace
 
 import numpy as np
@@ -251,13 +252,22 @@ def test_accumulated_mini_batches_step_like_one_larger_batch(run, capsys, tmp_pa
         state = torch.load(run(num_epochs=2, training_params=training_params) / "final_model.pth")["model_state_dict"]
         return torch.cat([value.flatten() for value in state.values()]), capsys.readouterr().out
 
+    def scales(out):  # per epoch: mean and max gradient norm before clipping, and the logged training loss
+        found = re.findall(r"Grad norm \(pre-clip\): mean ([\d.]+), max ([\d.]+)|Train Loss = ([\d.]+)", out)
+        return [float(number) for match in found for number in match if number]
+
     large, out = train(batch_size=2)
     assert "Effective batch size: 2 (batch_size 2 x gradient_accumulation_steps 1 x world_size 1)" in out
+    large_scales = scales(out)
+    assert len(large_scales) == 6
     # 12 mini-batches of 1 per epoch, in the order the 6 batches of 2 hold them: 6 steps on the same gradients
     accumulated, out = train(batch_size=1, gradient_accumulation_steps=2)
     assert "Effective batch size: 2 (batch_size 1 x gradient_accumulation_steps 2 x world_size 1)" in out
     assert out.count(" of 6 steps clipped") == 2
     assert torch.allclose(accumulated, large, rtol=1e-5, atol=1e-7)
+    # Every step is clipped and AdamW's update ignores the gradient's scale, so the weights would agree even if each
+    # mini-batch's loss were not divided by the window length. The gradient norms and the logged loss would not.
+    assert scales(out) == pytest.approx(large_scales, rel=1e-2)
     # ... which stepping after each of the 12 mini-batches does not give (main() updates TrainingConfig's
     # TRAINING_PARAMS in place, so a later call in the same process has to set the key back)
     assert (train(batch_size=1, gradient_accumulation_steps=1)[0] - large).abs().max() > 1e-3
@@ -288,5 +298,11 @@ def test_a_resume_says_whether_its_samples_per_optimizer_step_changed(run, capsy
     # A checkpoint written before the trainer accumulated gradients does not record them: it resumes all the same
     del first["config"]["optimizer_step"]
     torch.save(first, tmp_path / "older.pth")
+    # ... and, as its run took one step per mini-batch, accumulating now is pointed out
     out = resume(tmp_path / "older.pth", batch_size=1, gradient_accumulation_steps=2)
-    assert "Checkpoint does not record its samples per optimizer step" in out and "Resuming from epoch 1" in out
+    assert "WARNING: Checkpoint does not record its samples per optimizer step" in out
+    assert "Resuming from epoch 1" in out
+    notes = []
+    one_step_per_batch = {"batch_size": 2, "gradient_accumulation_steps": 1, "world_size": 1}
+    trainer.check_resume_samples_per_step(None, one_step_per_batch, notes.append)
+    assert notes[0].startswith("Checkpoint does not record its samples per optimizer step")
