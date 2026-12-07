@@ -501,11 +501,11 @@ def _group_learning_rate(group_name, scheduled_lr, backbone_lr_mult, scale_backb
     return scheduled_lr * backbone_lr_mult if scale_backbone and group_name == "backbone" else scheduled_lr
 
 
-def _training_step(model, x_data_batch, y_data_batch, loss_weights):
+def _training_step(model, x_data_batch, y_data_batch, loss_weights, accum_steps=1):
     """One batch's forward pass and loss, run as DDP's forward pass under DDP (``ddp_forward``).
 
-    Returns ``(loss, loss components (detached))``, or ``(zero loss, None)`` for a batch without valid samples or
-    whose loss reaches no trainable parameter. Only the loss carries gradients (see ``ddp_forward``).
+    Returns ``(loss / accum_steps, loss components (detached))``, or ``(zero loss, None)`` for a batch without valid
+    samples or whose loss reaches no trainable parameter. Only the loss carries gradients (see ``ddp_forward``).
     """
     predicted_params, target_params_batch, auxiliary_data = model.predict_from_batch(x_data_batch, y_data_batch)
     if predicted_params is None:
@@ -515,7 +515,53 @@ def _training_step(model, x_data_batch, y_data_batch, loss_weights):
     )
     if not reaches_parameters(loss, model):  # e.g. every sample filtered out: the loss is a placeholder leaf
         return zero_loss(model), None
+    if accum_steps > 1:  # the gradients a window accumulates then have the scale of one large batch
+        loss = loss / accum_steps
     return loss, {k: v.detach() if torch.is_tensor(v) else v for k, v in loss_components.items()}
+
+
+def _samples_per_step(step_settings):
+    """The samples one optimizer step averages: batch_size x gradient_accumulation_steps x world_size (the GPUs)."""
+    return step_settings["batch_size"] * step_settings["gradient_accumulation_steps"] * step_settings["world_size"]
+
+
+def _describe_step(step_settings):
+    return (
+        f"{_samples_per_step(step_settings)} (batch_size {step_settings['batch_size']} x gradient_accumulation_steps"
+        f" {step_settings['gradient_accumulation_steps']} x world_size {step_settings['world_size']})"
+    )
+
+
+def check_resume_samples_per_step(stored, current, log=print):
+    """Say on a resume whether one optimizer step still averages as many samples as when the checkpoint was written.
+
+    The learning-rate schedule belongs to that number, and a run moved to other hardware keeps it by trading
+    batch_size against gradient_accumulation_steps and the number of GPUs. stored is the checkpoint's
+    config["optimizer_step"]; checkpoints written before the single-view trainer accumulated gradients have none
+    (they took one optimizer step per mini-batch, on GPUs they do not record). Only prints: changing the number on
+    purpose is legitimate.
+    """
+    if not stored:
+        message = (
+            "Checkpoint does not record its samples per optimizer step (written before the single-view trainer"
+            " accumulated gradients: its run stepped after every mini-batch, i.e. batch_size x number of GPUs)."
+            f" This run: {_describe_step(current)}"
+        )
+        if current["gradient_accumulation_steps"] > 1:
+            message = (
+                f"WARNING: {message}. That is {current['gradient_accumulation_steps']} mini-batches per step where the"
+                " checkpoint's run took one: unless batch_size or the number of GPUs was reduced by that factor, the"
+                " samples per optimizer step change on this resume (set gradient_accumulation_steps to 1 to keep them)."
+            )
+        log(message)
+    elif _samples_per_step(stored) != _samples_per_step(current):
+        log(
+            f"WARNING: samples per optimizer step change on this resume: {_describe_step(stored)} in the checkpoint,"
+            f" now {_describe_step(current)}. The learning-rate schedule was set for the former; set batch_size and"
+            " gradient_accumulation_steps so that the product stays the same, unless the change is intended."
+        )
+    else:
+        log(f"Samples per optimizer step: {_describe_step(current)}, as in the checkpoint")
 
 
 def train_epoch(
@@ -530,6 +576,7 @@ def train_epoch(
     rank=0,
     skip_streak=0,
     clip_norm=1.0,
+    accum_steps=1,
 ):
     """
     Train the model for one epoch using batch processing.
@@ -548,6 +595,10 @@ def train_epoch(
             training_guards.update_skip_streak)
         clip_norm: Gradient norm that every optimizer step is clipped to (0 = no clipping); main() passes the
             config's optimizer.gradient_clip_norm
+        accum_steps: Mini-batches whose gradients are accumulated before each optimizer step (the config's
+            training.gradient_accumulation_steps). One step then averages batch_size x accum_steps samples per GPU,
+            at the memory of one mini-batch. The epoch's last window is shorter when the mini-batches do not divide
+            evenly, and its mini-batches keep the 1 / accum_steps weight, as in the multi-view trainer.
 
     Returns:
         Tuple of (average training loss, average parameter errors, step statistics). The step statistics hold the
@@ -572,37 +623,50 @@ def train_epoch(
         pbar = tqdm(train_loader, desc=f"Epoch {epoch}")
 
     param_device = next(model.parameters()).device
+    num_mini_batches = len(train_loader)
+    valid_in_window = 0  # mini-batches of the current accumulation window with valid samples on this rank
     for batch_idx, (x_data_batch, y_data_batch) in enumerate(pbar):
+        # The optimizer steps after the last mini-batch of each accumulation window: every accum_steps-th mini-batch
+        # and the epoch's last one (after every mini-batch without accumulation)
+        is_step_batch = (batch_idx + 1) % accum_steps == 0 or (batch_idx + 1) == num_mini_batches
         try:
-            # Zero gradients at the start of each batch
-            optimizer.zero_grad()
+            # Zero gradients at the start of each accumulation window
+            if batch_idx % accum_steps == 0:
+                optimizer.zero_grad()
+                valid_in_window = 0
 
             # Forward pass and loss, as DDP's forward under DDP so the backward pass all-reduces gradients. A batch
             # without valid samples backpropagates a zero loss, so every rank takes part in the same all-reduce.
-            loss, loss_components = ddp_forward(model, _training_step, x_data_batch, y_data_batch, loss_weights)
+            # Under DDP the accumulated gradients are all-reduced after every mini-batch, not only before the step
+            # (no model.no_sync(), see the multi-view trainer's train_epoch).
+            loss, loss_components = ddp_forward(
+                model, _training_step, x_data_batch, y_data_batch, loss_weights, accum_steps
+            )
             loss.backward()
-
-            # Step only if the batch had valid samples (on any rank: the replicas must take the same steps)
             has_data = loss_components is not None
-            if not (any_rank(has_data, param_device) if is_distributed else has_data):
-                continue
+            valid_in_window += has_data
 
-            # Clip and update parameters, unless the gradients are not finite: one such step would turn every weight
-            # into NaN. Under DDP the gradients are all-reduced, so every rank takes the same branch.
-            step_taken = step_if_finite(model, optimizer, clip_norm, grad_norms)
-            if not step_taken:
-                skipped_steps += 1
-                if rank == 0 and (skipped_steps <= 5 or skipped_steps % 50 == 0):
-                    print(
-                        f"Warning: non-finite gradients after mini-batch {batch_idx}, optimizer step skipped"
-                        f" ({skipped_steps} this epoch)"
-                    )
-            skip_streak = update_skip_streak(skip_streak, step_taken, epoch, batch_idx)
+            # Step at the end of the window, and only if a mini-batch in it had valid samples (on any rank: the
+            # replicas must take the same steps)
+            window_has_data = valid_in_window > 0
+            if is_step_batch and (any_rank(window_has_data, param_device) if is_distributed else window_has_data):
+                # Clip and update parameters, unless the gradients are not finite: one such step would turn every
+                # weight into NaN. Under DDP the gradients are all-reduced, so every rank takes the same branch.
+                step_taken = step_if_finite(model, optimizer, clip_norm, grad_norms)
+                if not step_taken:
+                    skipped_steps += 1
+                    if rank == 0 and (skipped_steps <= 5 or skipped_steps % 50 == 0):
+                        print(
+                            f"Warning: non-finite gradients after mini-batch {batch_idx}, optimizer step skipped"
+                            f" ({skipped_steps} this epoch)"
+                        )
+                skip_streak = update_skip_streak(skip_streak, step_taken, epoch, batch_idx)
             if not has_data:
                 continue
 
-            # Record loss and parameter errors; a non-finite batch would make the epoch average NaN
-            batch_loss = loss.item()
+            # Record loss and parameter errors (the loss before its 1 / accum_steps scaling); a non-finite batch
+            # would make the epoch average NaN
+            batch_loss = loss.item() * accum_steps
             if not np.isfinite(batch_loss):
                 nonfinite_batches += 1
                 continue
@@ -635,6 +699,10 @@ def train_epoch(
             if isinstance(e, torch.cuda.OutOfMemoryError):
                 gc.collect()
                 torch.cuda.empty_cache()
+            # A backward pass cut short can leave part of this mini-batch's gradients on top of the window's: drop
+            # what the window has accumulated instead of stepping on it. Its remaining mini-batches start over.
+            optimizer.zero_grad()
+            valid_in_window = 0
             continue
 
     if rank == 0 and (nonfinite_batches or skipped_steps):
@@ -1192,6 +1260,7 @@ def load_checkpoint(
     rank=0,
     split_settings=None,
     allow_split_change=False,
+    optimizer_step=None,
 ):
     """
     Load checkpoint and restore model, optimizer state and training history.
@@ -1206,6 +1275,9 @@ def load_checkpoint(
         split_settings: The current run's split settings (seed, ratios, split_method,
             holdout_fold). If given, resuming a checkpoint trained on a different split
             raises SplitMismatchError unless allow_split_change.
+        optimizer_step: The current run's batch_size, gradient_accumulation_steps and world_size. If given, the
+            log says whether the samples per optimizer step differ from the checkpoint's
+            (check_resume_samples_per_step).
 
     Returns:
         Tuple of (start_epoch, train_losses, val_losses, train_param_errors, val_param_errors, best_val_loss)
@@ -1235,6 +1307,8 @@ def load_checkpoint(
         if split_settings is not None:
             stored = (checkpoint.get("config") or {}).get("training_params")
             check_resume_split(stored, split_settings, checkpoint_path, allow_change=allow_split_change, log=log)
+        if optimizer_step is not None:
+            check_resume_samples_per_step((checkpoint.get("config") or {}).get("optimizer_step"), optimizer_step, log)
 
         # Load model state (handle DDP compatibility)
         model_state_dict = checkpoint["model_state_dict"]
@@ -1486,7 +1560,8 @@ def save_checkpoint(
         best_val_loss: Best validation loss so far
         checkpoint_path: Path to save checkpoint
         checkpoint_config: Optional dict with 'model_config', 'training_params' (at least
-            'rotation_representation'), 'scale_trans_mode', 'scale_trans_config', 'shape_family'.
+            'rotation_representation'), 'scale_trans_mode', 'scale_trans_config', 'shape_family', and
+            'optimizer_step' (the run's batch_size, gradient_accumulation_steps and world_size).
     """
     state = {
         "epoch": epoch,
@@ -1613,6 +1688,11 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
     allow_mesh_scaling = bool(mesh_scaling_cfg.get("allow_mesh_scaling", False))
     mesh_scale_init = float(mesh_scaling_cfg.get("init_mesh_scale", 1.0))
 
+    # Mini-batches whose gradients are accumulated before each optimizer step (train_epoch)
+    accum_steps = int(training_params.get("gradient_accumulation_steps", 1))
+    if accum_steps < 1:
+        raise ValueError(f"gradient_accumulation_steps must be at least 1, got {accum_steps}")
+
     # Build config to save in checkpoints so run_inference can load without training_config
     checkpoint_config = {
         "model_config": model_config.copy(),
@@ -1644,6 +1724,13 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         # mesh renders at native size — ~35x too large vs the metric 3D).
         "allow_mesh_scaling": allow_mesh_scaling,
         "init_mesh_scale": mesh_scale_init,
+        # What one optimizer step averages, for the check on a resume (check_resume_samples_per_step). Not in
+        # training_params: the benchmark takes its own batch size from a batch_size it finds there.
+        "optimizer_step": {
+            "batch_size": training_params["batch_size"],
+            "gradient_accumulation_steps": accum_steps,
+            "world_size": world_size,
+        },
     }
 
     # Use checkpoint from config if not provided as argument
@@ -1861,8 +1948,6 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
 
         if rank == 0:
             print(f"Using distributed samplers for {world_size} GPUs")
-            print(f"Effective batch size per GPU: {batch_size}")
-            print(f"Total effective batch size: {batch_size * world_size}")
 
         # Debug: Print sampler information (only from rank 0 to reduce noise)
         if rank == 0:
@@ -1877,6 +1962,11 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
             train_sampler = None
 
         val_sampler = test_sampler = None
+
+    # One optimizer step averages the gradients of accum_steps mini-batches on each of the world_size GPUs (the
+    # multi-view trainer prints the same line)
+    if not is_distributed or rank == 0:
+        print(f"Effective batch size: {_describe_step(checkpoint_config['optimizer_step'])}")
 
     # Try to create data loaders with multiprocessing, fallback to single-threaded if issues
     try:
@@ -2155,6 +2245,7 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
             rank=rank,
             split_settings=checkpoint_config["training_params"],
             allow_split_change=bool(dataset_cfg.get("allow_split_change", False)),
+            optimizer_step=checkpoint_config["optimizer_step"],
         )
 
     if not is_distributed or rank == 0:
@@ -2240,6 +2331,7 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
             rank,
             skip_streak=skip_streak,
             clip_norm=clip_norm,
+            accum_steps=accum_steps,
         )
         skip_streak = step_stats["skip_streak"]
         train_losses.append(train_loss)
@@ -2454,6 +2546,12 @@ if __name__ == "__main__":
         help="Rotation representation for joint rotations (overrides config default)",
     )
     parser.add_argument("--batch_size", type=int, default=None, help="Batch size (overrides config default)")
+    parser.add_argument(
+        "--gradient_accumulation_steps",
+        type=int,
+        default=None,
+        help="Accumulate gradients over N mini-batches before each optimizer step (overrides config default)",
+    )
     parser.add_argument("--learning_rate", type=float, default=None, help="Learning rate (overrides config default)")
     parser.add_argument("--num_epochs", type=int, default=None, help="Number of epochs (overrides config default)")
     parser.add_argument(
@@ -2523,6 +2621,9 @@ if __name__ == "__main__":
         if args.batch_size is not None:
             cli_overrides["training"] = cli_overrides.get("training", {})
             cli_overrides["training"]["batch_size"] = args.batch_size
+        if args.gradient_accumulation_steps is not None:
+            cli_overrides["training"] = cli_overrides.get("training", {})
+            cli_overrides["training"]["gradient_accumulation_steps"] = args.gradient_accumulation_steps
         if args.learning_rate is not None:
             cli_overrides["optimizer"] = cli_overrides.get("optimizer", {})
             cli_overrides["optimizer"]["learning_rate"] = args.learning_rate
@@ -2615,6 +2716,7 @@ if __name__ == "__main__":
             args.seed is not None
             or args.rotation_representation is not None
             or args.batch_size is not None
+            or args.gradient_accumulation_steps is not None
             or args.learning_rate is not None
             or args.num_epochs is not None
             or args.backbone is not None
@@ -2627,6 +2729,8 @@ if __name__ == "__main__":
                 config_override["training_params"]["rotation_representation"] = args.rotation_representation
             if args.batch_size is not None:
                 config_override["training_params"]["batch_size"] = args.batch_size
+            if args.gradient_accumulation_steps is not None:
+                config_override["training_params"]["gradient_accumulation_steps"] = args.gradient_accumulation_steps
             if args.learning_rate is not None:
                 config_override["training_params"]["learning_rate"] = args.learning_rate
             if args.num_epochs is not None:
@@ -2678,9 +2782,7 @@ if __name__ == "__main__":
         print(f"Launching multi-GPU training on {args.num_gpus} GPUs (using mp.spawn)...")
         print(f"Master port: {master_port}")
         print(f"Batch size per GPU: {args.batch_size if args.batch_size else 'from config'}")
-        print(
-            f"Total effective batch size: {args.batch_size * args.num_gpus if args.batch_size else 'config_batch_size * num_gpus'}"
-        )
+        # Rank 0 prints the effective batch size (batch_size x gradient_accumulation_steps x world_size) in main()
 
         # Launch multi-GPU training using spawn
         mp.spawn(

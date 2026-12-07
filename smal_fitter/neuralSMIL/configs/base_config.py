@@ -640,6 +640,8 @@ class BaseTrainingConfig:
             raise ValueError("loss_curriculum.joint_twist_free_deg must be in [0, 180)")
         if self.training.rotation_representation not in ("6d", "axis_angle"):
             raise ValueError(f"Invalid rotation_representation '{self.training.rotation_representation}'")
+        if self.training.gradient_accumulation_steps < 1:
+            raise ValueError("training.gradient_accumulation_steps must be at least 1")
 
     def get_loss_weights_for_epoch(self, epoch: int) -> Dict[str, float]:
         """
@@ -705,6 +707,7 @@ class BaseTrainingConfig:
                 "learning_rate": self.optimizer.learning_rate,
                 "weight_decay": self.optimizer.weight_decay,
                 "gradient_clip_norm": self.optimizer.gradient_clip_norm,
+                "gradient_accumulation_steps": self.training.gradient_accumulation_steps,
                 "seed": self.training.seed,
                 "rotation_representation": self.training.rotation_representation,
                 "resume_checkpoint": self.training.resume_checkpoint,
