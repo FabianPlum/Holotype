@@ -5,7 +5,8 @@ A run stopped by TrainingDiverged must not write it: the chain would take the di
 non-finite loss is left out of the epoch's training loss.
 The optimizer groups carry the model's group names, and only the backbone group trains at the backbone multiplier.
 Optimizer steps are clipped at the config's optimizer.gradient_clip_norm. A resume checkpoint that cannot be loaded
-stops the run.
+stops the run. With training.gradient_accumulation_steps the optimizer steps on the gradients of several mini-batches
+as on one larger batch, and a resume says whether its samples per optimizer step are the checkpoint's.
 """
 
 import copy
@@ -232,3 +233,60 @@ def test_a_resume_checkpoint_that_cannot_be_loaded_stops_the_run(run, tmp_path):
         run(num_epochs=2, checkpoint=str(tmp_path / "missing.pth"))
     assert (checkpoints / "best_model.pth").read_bytes() == best
     assert not (checkpoints / "checkpoint_epoch_1.pth").exists()
+
+
+def test_accumulated_mini_batches_step_like_one_larger_batch(run, capsys, tmp_path, monkeypatch):
+    # training.gradient_accumulation_steps of a JSON config reaches main() in the legacy dict's training_params
+    (tmp_path / "config.json").write_text(
+        json.dumps({"mode": "singleview", "training": {"gradient_accumulation_steps": 4}})
+    )
+    legacy = load_config(str(tmp_path / "config.json")).to_legacy_dict()
+    assert legacy["training_params"]["gradient_accumulation_steps"] == 4
+    assert TrainingConfig.TRAINING_PARAMS["gradient_accumulation_steps"] == 1  # without a JSON config
+    # A learning rate at which an epoch's steps move the weights far beyond rounding
+    monkeypatch.setitem(TrainingConfig.LEARNING_RATE_CURRICULUM, "base_learning_rate", 1e-2)
+    monkeypatch.setitem(TrainingConfig.LEARNING_RATE_CURRICULUM, "lr_stages", [])
+
+    def train(**training_params):  # two epochs: the final weights as one vector, and the log
+        state = torch.load(run(num_epochs=2, training_params=training_params) / "final_model.pth")["model_state_dict"]
+        return torch.cat([value.flatten() for value in state.values()]), capsys.readouterr().out
+
+    large, out = train(batch_size=2)
+    assert "Effective batch size: 2 (batch_size 2 x gradient_accumulation_steps 1 x world_size 1)" in out
+    # 12 mini-batches of 1 per epoch, in the order the 6 batches of 2 hold them: 6 steps on the same gradients
+    accumulated, out = train(batch_size=1, gradient_accumulation_steps=2)
+    assert "Effective batch size: 2 (batch_size 1 x gradient_accumulation_steps 2 x world_size 1)" in out
+    assert out.count(" of 6 steps clipped") == 2
+    assert torch.allclose(accumulated, large, rtol=1e-5, atol=1e-7)
+    # ... which stepping after each of the 12 mini-batches does not give (main() updates TrainingConfig's
+    # TRAINING_PARAMS in place, so a later call in the same process has to set the key back)
+    assert (train(batch_size=1, gradient_accumulation_steps=1)[0] - large).abs().max() > 1e-3
+    # The window the epoch ends in is shorter: 6 mini-batches in windows of 4 take 2 steps
+    assert train(batch_size=2, gradient_accumulation_steps=4)[1].count(" of 2 steps clipped") == 2
+
+
+def test_a_resume_says_whether_its_samples_per_optimizer_step_changed(run, capsys, tmp_path):
+    checkpoints = run(num_epochs=1, training_params={"batch_size": 2})
+    first = torch.load(checkpoints / "checkpoint_epoch_0.pth")
+    assert first["config"]["optimizer_step"] == {"batch_size": 2, "gradient_accumulation_steps": 1, "world_size": 1}
+    assert "batch_size" not in first["config"]["training_params"]  # the benchmark would take it as its own batch size
+    capsys.readouterr()
+
+    def resume(checkpoint, **training_params):
+        run(num_epochs=2, checkpoint=str(checkpoint), training_params=training_params)
+        return capsys.readouterr().out
+
+    # Half the batch, accumulated twice: the same samples per step
+    out = resume(checkpoints / "checkpoint_epoch_0.pth", batch_size=1, gradient_accumulation_steps=2)
+    assert "x gradient_accumulation_steps 2 x world_size 1), as in the checkpoint" in out
+    resumed = torch.load(checkpoints / "checkpoint_epoch_1.pth")["config"]["optimizer_step"]
+    assert resumed == {"batch_size": 1, "gradient_accumulation_steps": 2, "world_size": 1}
+    # Another number is pointed out, and the run continues
+    out = resume(checkpoints / "checkpoint_epoch_0.pth", batch_size=2, gradient_accumulation_steps=2)
+    assert "WARNING: samples per optimizer step change on this resume: 2 (batch_size 2 x" in out
+    assert "now 4 (batch_size 2 x gradient_accumulation_steps 2 x world_size 1)" in out and "Epoch 1:" in out
+    # A checkpoint written before the trainer accumulated gradients does not record them: it resumes all the same
+    del first["config"]["optimizer_step"]
+    torch.save(first, tmp_path / "older.pth")
+    out = resume(tmp_path / "older.pth", batch_size=1, gradient_accumulation_steps=2)
+    assert "Checkpoint does not record its samples per optimizer step" in out and "Resuming from epoch 1" in out

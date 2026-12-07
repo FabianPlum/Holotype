@@ -175,6 +175,6 @@
     "resume_checkpoint": null,
     "use_gt_camera_init": false,
     "use_mixed_precision": false,
-    "gradient_accumulation_steps": 2
+    "gradient_accumulation_steps": 1
   }
 }

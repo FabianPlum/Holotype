@@ -179,8 +179,8 @@ def _worker(rank, store_uri, queue, exit_barrier):
 
     # 8. Both trainers' train_epoch over 7 batches whose kinds differ per rank. A rank without a prediction, or whose
     # loss reaches no parameter, still joins every all-reduce, and any_rank gives both ranks the same optimizer steps:
-    # single-view after each batch with a real loss on some rank, multi-view (2 accumulation steps, clipping) after
-    # each window with one. Window [4, 5] uses a parameter only in rank 0's first mini-batch and has a real loss in its
+    # single-view after each batch with a real loss on some rank; with 2 accumulation steps and clipping (single-view
+    # and multi-view) after each window with one. Window [4, 5] uses a parameter only in rank 0's first mini-batch and has a real loss in its
     # last mini-batch on both ranks: with model.no_sync() on the first mini-batch (master before #119) that parameter
     # keeps rank 0's local gradient on torch < 2.4 (pytorch/pytorch#124193) and the replicas drift apart. (In the
     # other windows zero_loss touches every parameter in the synchronised mini-batch, which would hide it.)
@@ -190,11 +190,10 @@ def _worker(rank, store_uri, queue, exit_barrier):
     ][rank]
     common = {"device": "cpu", "epoch": 0, "is_distributed": True, "rank": rank}
     mv_config = {"gradient_accumulation_steps": 2, "gradient_clip_norm": 0.5}
+    sv_epoch = partial(train_smil_regressor.train_epoch, criterion=None, loss_weights={}, **common)
     train_epochs = {  # trainer: (train_epoch(model, loader, optimizer), the batches after which both ranks step)
-        "singleview": (
-            partial(train_smil_regressor.train_epoch, criterion=None, loss_weights={}, **common),
-            [2, 4, 5, 6],
-        ),
+        "singleview": (sv_epoch, [2, 4, 5, 6]),
+        "singleview_accumulating": (partial(sv_epoch, accum_steps=2, clip_norm=0.5), [3, 5, 6]),
         "multiview": (partial(train_multiview_regressor.train_epoch, training_config=mv_config, **common), [3, 5, 6]),
     }
     for trainer, (train_epoch, expected_steps) in train_epochs.items():
