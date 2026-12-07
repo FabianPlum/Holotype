@@ -1,0 +1,299 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  One disposable GPU node for Holotype training - an Auto Scaling group of at most one instance that runs a plan of
+  jobs from the store bucket and sets itself back to zero when the plan has ended. A group, not a bare instance, so
+  that missing capacity is retried and an interrupted Spot instance is replaced; the replacement resumes from the
+  bucket.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: launch template (Deep Learning Base AMI + user data) -> Auto Scaling group 0..1 -> node supervisor <-> bucket
+    must:
+      - stack name must start with holotype-node- (the node role may only scale groups named holotype-node-*)
+      - the group is created with 0 instances; starting a node is a separate, explicit set-desired-capacity
+      - update the stack only while the node is stopped (holotype_aws.py deploy-node refuses otherwise)
+    ref:
+      - at: hpc_files/aws/README.md
+        has: runbook, plan format, what the node supervisor does
+      - at: hpc_files/aws/node/holotype_node.py
+        has: the supervisor the user data starts
+
+Parameters:
+  NodeName:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{0,30}"
+    Description: Short name of the node. Its status goes to nodes/<NodeName>/ in the bucket.
+  PlanName:
+    Type: String
+    AllowedPattern: "[A-Za-z0-9_.-]+"
+    Description: Plan the node runs (specs/plans/<PlanName>.json in the bucket).
+  BucketName:
+    Type: String
+    Description: Store bucket (output BucketName of the holotype-training-base stack).
+  NodeInstanceProfileArn:
+    Type: String
+    Description: Output NodeInstanceProfileArn of the holotype-training-base stack.
+  NodeSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Output NodeSecurityGroupId of the holotype-training-base stack.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnets to launch in. More Availability Zones mean more places to find capacity.
+  InstanceType:
+    Type: String
+    Default: p5.48xlarge
+    Description: Instance type. The plan must match its GPU count and memory (see the README).
+  Market:
+    Type: String
+    Default: on-demand
+    AllowedValues: [on-demand, spot]
+    Description: On-Demand, or Spot (cheaper, can be interrupted - the node resumes from the last checkpoint).
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      AMI id of a Deep Learning Base GPU AMI (Ubuntu 22.04). An id, not the "latest" Systems Manager parameter, so
+      that every update of the stack keeps the image the smoke test ran on (holotype_aws.py records and reuses it).
+  RootDeviceName:
+    Type: String
+    Default: /dev/sda1
+    Description: Root device name of the AMI (aws ec2 describe-images shows it).
+  RootVolumeGiB:
+    Type: Number
+    Default: 300
+    MinValue: 150
+    Description: Root volume size. Holds the conda environment, and everything else on types without instance store.
+  OnFinish:
+    Type: String
+    Default: scale_to_zero
+    AllowedValues: [scale_to_zero, keep]
+    Description: What the node does when its plan has ended. keep leaves it running for inspection - and billing.
+  IdleCpuPercent:
+    Type: Number
+    Default: 0.25
+    Description: >-
+      Average CPU below which the node counts as idle. One busy process on a 192-vCPU node is 0.5 percent, so the
+      default stays below a single benchmark job.
+  IdleEvaluationPeriods:
+    Type: Number
+    Default: 12
+    MinValue: 3
+    Description: Consecutive 5-minute periods of idleness after which the group is set to zero (12 = one hour).
+
+Conditions:
+  IsSpot: !Equals [!Ref Market, spot]
+
+Resources:
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          the AMI brings the NVIDIA driver; the code's own CUDA 11.8 stack comes from the conda environment the
+          supervisor restores from the bucket. User data installs the AWS CLI if the image has none, then installs
+          and starts the supervisor, so a change of code needs no new template. The service unit stops with
+          KillMode=mixed - on a Spot interruption or a stop only the supervisor gets SIGTERM, ends its jobs and
+          saves their checkpoints, and exits 0 without touching the group, so the group replaces the instance.
+        must:
+          - IMDSv2 required
+          - no key pair and no inbound access - use Session Manager
+          - if user data fails before the supervisor runs it sets the group to zero itself (through the AWS CLI or
+            boto3 - with neither on the image only the idle alarm ends the node)
+          - KillMode=mixed and a TimeoutStopSec above the supervisor's own 20 s job shutdown plus its uploads
+        mutable: free-to-tune
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !Ref NodeInstanceProfileArn
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            DeleteOnTermination: true
+            Groups:
+              - !Ref NodeSecurityGroupId
+        BlockDeviceMappings:
+          - DeviceName: !Ref RootDeviceName
+            Ebs:
+              VolumeSize: !Ref RootVolumeGiB
+              VolumeType: gp3
+              Iops: 6000
+              Throughput: 500
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${AWS::StackName}"
+              - Key: Project
+                Value: holotype
+          - ResourceType: volume
+            Tags:
+              - Key: Name
+                Value: !Sub "${AWS::StackName}"
+              - Key: Project
+                Value: holotype
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # Installs and starts the Holotype node supervisor. Log: /var/log/holotype-bootstrap.log
+            exec >> /var/log/holotype-bootstrap.log 2>&1
+            set -uxo pipefail
+            export AWS_DEFAULT_REGION=${AWS::Region} HOME=/root
+            ASG=${AWS::StackName}-asg
+            give_up() {
+              echo "bootstrap failed at $(date -u +%FT%TZ): $1"
+              aws s3 cp /var/log/holotype-bootstrap.log s3://${BucketName}/nodes/${NodeName}/bootstrap_failed.log || true
+              if [ "${OnFinish}" = scale_to_zero ]; then
+                aws autoscaling set-desired-capacity --auto-scaling-group-name "$ASG" --desired-capacity 0 \
+                  || python3 -c "import boto3; boto3.client('autoscaling').set_desired_capacity(AutoScalingGroupName='$ASG', DesiredCapacity=0)"
+              fi
+              exit 1
+            }
+            # Newer releases of the AMI may come without the AWS CLI, or with it under another name.
+            if ! command -v aws && [ -x /usr/local/bin/aws2 ]; then ln -sf /usr/local/bin/aws2 /usr/local/bin/aws; fi
+            if ! command -v aws; then
+              cd /tmp && curl -sSfo awscliv2.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \
+                && { unzip -q awscliv2.zip || python3 -m zipfile -e awscliv2.zip .; } && chmod -R a+x aws && ./aws/install
+              cd /
+            fi
+            aws --version || give_up "no aws command on the AMI and none could be installed"
+            aws configure set default.s3.max_concurrent_requests 64
+            aws configure set default.s3.multipart_chunksize 64MB
+            mkdir -p /opt/holotype/node
+            aws s3 cp s3://${BucketName}/tools/node/holotype_node.py /opt/holotype/node/ || give_up "supervisor download"
+            # The AMI mounts instance store volumes at /opt/dlami/nvme; without them the root volume is used.
+            WORK=/opt/holotype/work
+            if lsblk -d -o MODEL | grep -q "Instance Storage"; then
+              for attempt in $(seq 1 30); do mountpoint -q /opt/dlami/nvme && break; sleep 5; done
+              mountpoint -q /opt/dlami/nvme && WORK=/opt/dlami/nvme/holotype
+            fi
+            cat > /etc/holotype-node.env <<EOF
+            HOME=/root
+            AWS_DEFAULT_REGION=${AWS::Region}
+            HOLOTYPE_STORE=s3://${BucketName}
+            HOLOTYPE_NODE=${NodeName}
+            HOLOTYPE_PLAN=${PlanName}
+            HOLOTYPE_WORK=$WORK
+            HOLOTYPE_ASG=$ASG
+            HOLOTYPE_ON_FINISH=${OnFinish}
+            EOF
+            sed -i 's/^ *//' /etc/holotype-node.env
+            cat > /etc/systemd/system/holotype-node.service <<'EOF'
+            [Unit]
+            Description=Holotype node supervisor
+            After=network-online.target
+            Wants=network-online.target
+
+            [Service]
+            EnvironmentFile=/etc/holotype-node.env
+            ExecStart=/usr/bin/python3 -u /opt/holotype/node/holotype_node.py --store ${!HOLOTYPE_STORE} --node ${!HOLOTYPE_NODE} --plan ${!HOLOTYPE_PLAN} --work ${!HOLOTYPE_WORK} --asg ${!HOLOTYPE_ASG} --on-finish ${!HOLOTYPE_ON_FINISH} --log-file /var/log/holotype-node.log --log-file /var/log/holotype-bootstrap.log
+            StandardOutput=append:/var/log/holotype-node.log
+            StandardError=append:/var/log/holotype-node.log
+            Restart=on-failure
+            RestartSec=30
+            RestartPreventExitStatus=3
+            KillMode=mixed
+            TimeoutStopSec=110
+            LimitNOFILE=1048576
+
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            sed -i 's/^ *//' /etc/systemd/system/holotype-node.service
+            systemctl daemon-reload
+            systemctl enable --now holotype-node.service || give_up "service start"
+
+  NodeGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          0..1 instances. No DesiredCapacity here on purpose - the group starts empty, a person starts the node
+          (set-desired-capacity 1), and the node ends it (set-desired-capacity 0). An update of a stopped node
+          starts nothing. An update of a running node is another matter - a new plan or image applies to the next
+          instance, which after a Spot interruption is the replacement, and a change of market or subnets makes
+          the group replace the running instance. The maintenance policy makes any such replacement terminate
+          first and launch second, so that two instances never run the same plan.
+        must:
+          - MaxSize 1 - a second instance would run the same plan against the same results
+          - InstanceMaintenancePolicy 0 to 100 percent - never launch a replacement before the old instance is gone
+          - the name must stay <stack name>-asg (user data and the node role's policy rely on it)
+        mutability:
+          AutoScalingGroupName: must-never-change
+          MaxSize: must-never-change
+    Properties:
+      AutoScalingGroupName: !Sub "${AWS::StackName}-asg"
+      MinSize: "0"
+      MaxSize: "1"
+      VPCZoneIdentifier: !Ref SubnetIds
+      HealthCheckType: EC2
+      InstanceMaintenancePolicy:
+        MinHealthyPercentage: 0
+        MaxHealthyPercentage: 100
+      MixedInstancesPolicy:
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref LaunchTemplate
+            Version: !GetAtt LaunchTemplate.LatestVersionNumber
+        InstancesDistribution:
+          OnDemandBaseCapacity: 0
+          OnDemandPercentageAboveBaseCapacity: !If [IsSpot, 0, 100]
+          SpotAllocationStrategy: price-capacity-optimized
+      Tags:
+        - Key: Project
+          Value: holotype
+          PropagateAtLaunch: true
+
+  ScaleToZeroPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: the idle alarm's only action - sets the group to zero instances
+        must:
+          - stay SimpleScaling with ExactCapacity 0
+    Properties:
+      AutoScalingGroupName: !Ref NodeGroup
+      PolicyType: SimpleScaling
+      AdjustmentType: ExactCapacity
+      ScalingAdjustment: 0
+      Cooldown: "300"
+
+  IdleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          backstop for a node that neither works nor ends itself (boot failure, hung supervisor). Training keeps
+          dozens of data-loader processes busy, and even one benchmark job is 0.5 percent of a 192-vCPU node, so a
+          node below the threshold for an hour is doing nothing. The alarm can stay in ALARM for a while after it
+          emptied the group - holotype_aws.py start waits for it to clear.
+        must:
+          - missing data must not count as idle (an empty group reports nothing)
+    Properties:
+      AlarmDescription: Holotype node idle - sets its Auto Scaling group to zero
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref NodeGroup
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: !Ref IdleEvaluationPeriods
+      Threshold: !Ref IdleCpuPercent
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ScaleToZeroPolicy
+
+Outputs:
+  AutoScalingGroupName:
+    Description: Start the node with set-desired-capacity 1 on this group
+    Value: !Ref NodeGroup

@@ -1,0 +1,23 @@
+{
+  "name": "sticks_fold2_cooldown",
+  "description": "Run 2: stick multi-view cooldown, blocked fold 2, epochs 600-749",
+  "commit": "40d6cfc4cc826ca6d4935c48e49f2f7759c6b92b",
+  "trainer": "smal_fitter.neuralSMIL.train_multiview_regressor",
+  "resume_flag": "--resume_checkpoint",
+  "accumulation": true,
+  "config": "sticks_fold2_cooldown.json",
+  "config_md5": "a0bb8a81cfb6ac6403786d8408f66da9",
+  "inputs": {
+    "smal_model.smal_file": "models/SMILy_STICK.pkl",
+    "dataset.data_path": "datasets/SMILySTICKS_centred_reprojected_FIXED_raw2d.h5"
+  },
+  "resume_from": "checkpoints/stick_blocked/checkpoint_epoch_0599.pth",
+  "samples_per_step": 256,
+  "images_per_sample": 5,
+  "first_lr": 1e-05,
+  "last_epoch": 749,
+  "bench": {
+    "batch_size": 8,
+    "num_workers": 6
+  }
+}

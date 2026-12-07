@@ -1,0 +1,20 @@
+{
+  "name": "prepare",
+  "description": "No GPU needed (any 4-vCPU instance with the same AMI): builds and caches the conda environment and the ViT-L weights, and checks every input in the bucket against its sha256.",
+  "gpus": 0,
+  "stages": [],
+  "prepare_commits": [
+    "989989b73b312954507859c34852fed707d5c576"
+  ],
+  "verify_inputs": [
+    "datasets/SMILySTICKS_centred_reprojected_FIXED_raw2d.h5",
+    "datasets/combined_mice_falkner5_white_m103_v6.h5",
+    "models/SMILy_STICK_limits_v1_1.pkl",
+    "models/SMILy_STICK.pkl",
+    "models/SMILy_Mouse_static_joints_Falkner_conv_repose_limbfix_proxies_limits.pkl",
+    "checkpoints/stick_blocked/checkpoint_epoch_0599.pth",
+    "checkpoints/stick_random/checkpoint_epoch_0599.pth",
+    "checkpoints/mouse_blocked/checkpoint_epoch_0299.pth",
+    "checkpoints/mouse_random/checkpoint_epoch_0299.pth"
+  ]
+}

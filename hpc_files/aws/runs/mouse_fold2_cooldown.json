@@ -1,0 +1,23 @@
+{
+  "name": "mouse_fold2_cooldown",
+  "description": "Run 4: mouse multi-view cooldown, blocked fold 2, epochs 300-329 (restarted from the main run's e299)",
+  "commit": "40d6cfc4cc826ca6d4935c48e49f2f7759c6b92b",
+  "trainer": "smal_fitter.neuralSMIL.train_multiview_regressor",
+  "resume_flag": "--resume_checkpoint",
+  "accumulation": true,
+  "config": "mouse_fold2_cooldown.json",
+  "config_md5": "c1f946677ecf898bb863331a3f919a9a",
+  "inputs": {
+    "smal_model.smal_file": "models/SMILy_Mouse_static_joints_Falkner_conv_repose_limbfix_proxies_limits.pkl",
+    "dataset.data_path": "datasets/combined_mice_falkner5_white_m103_v6.h5"
+  },
+  "resume_from": "checkpoints/mouse_blocked/checkpoint_epoch_0299.pth",
+  "samples_per_step": 64,
+  "images_per_sample": 12,
+  "first_lr": 1e-05,
+  "last_epoch": 329,
+  "bench": {
+    "batch_size": 1,
+    "num_workers": 6
+  }
+}

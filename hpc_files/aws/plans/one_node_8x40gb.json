@@ -1,0 +1,88 @@
+{
+  "name": "one_node_8x40gb",
+  "description": "All five runs on one node with 8 GPUs of 40-48 GB (p4d.24xlarge, g6e.48xlarge): smaller per-GPU batches, more accumulation.",
+  "gpus": 8,
+  "gpu_mem_gib": 40,
+  "stages": [
+    [
+      {
+        "run": "sticks_fold2_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "port": 29500,
+        "batch_size": 16,
+        "gradient_accumulation_steps": 4
+      },
+      {
+        "run": "sticks_random_cooldown",
+        "gpus": [
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29501,
+        "batch_size": 16,
+        "gradient_accumulation_steps": 4
+      }
+    ],
+    [
+      {
+        "run": "sticks_mono_fold2",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 32,
+        "gradient_accumulation_steps": 1
+      }
+    ],
+    [
+      {
+        "run": "mouse_fold2_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 4,
+        "gradient_accumulation_steps": 2
+      }
+    ],
+    [
+      {
+        "run": "mouse_random_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 4,
+        "gradient_accumulation_steps": 2
+      }
+    ]
+  ]
+}

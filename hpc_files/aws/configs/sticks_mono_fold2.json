@@ -1,0 +1,188 @@
+{
+  "mode": "singleview",
+  "smal_model": {
+    "smal_file": "/hpcwork/rwth2151/models/SMILy_STICK_limits_v1_1.pkl",
+    "shape_family": null
+  },
+  "dataset": {
+    "data_path": "/hpcwork/rwth2151/datasets/SMILySTICKS_centred_reprojected_FIXED_raw2d.h5",
+    "train_ratio": 0.8,
+    "val_ratio": 0.05,
+    "test_ratio": 0.15,
+    "split_method": "blocked",
+    "holdout_fold": 2,
+    "keypoint_source": "reprojected",
+    "train_sub_sampling": 0.2,
+    "from_multiview": true,
+    "frame_convention": "camera_centric",
+    "expand_all_views": true,
+    "use_ue_scaling": false
+  },
+  "model": {
+    "backbone_name": "vit_large_patch16_224",
+    "freeze_backbone": false,
+    "backbone_unfreeze_epoch": null,
+    "backbone_lr_multiplier": 0.1,
+    "hidden_dim": 512,
+    "head_type": "transformer_decoder",
+    "use_unity_prior": false,
+    "rgb_only": false,
+    "transformer_depth": 6,
+    "transformer_heads": 8,
+    "transformer_dim_head": 64,
+    "transformer_mlp_dim": 1024,
+    "transformer_dropout": 0.1,
+    "transformer_ief_iters": 3,
+    "transformer_trans_scale_factor": 1
+  },
+  "optimizer": {
+    "learning_rate": 2e-05,
+    "weight_decay": 0.0001,
+    "gradient_clip_norm": 1.0,
+    "optimizer_type": "adamw",
+    "lr_schedule": {
+      "0": 2e-05,
+      "260": 1e-05,
+      "440": 2e-06,
+      "600": 5e-07
+    }
+  },
+  "loss_curriculum": {
+    "joint_twist_free_deg": 30.0,
+    "base_weights": {
+      "global_rot": 0.0,
+      "joint_rot": 0.001,
+      "betas": 0.0005,
+      "trans": 0.0005,
+      "fov": 0.0,
+      "cam_rot": 0.0,
+      "cam_trans": 0.0,
+      "log_beta_scales": 0.0005,
+      "betas_trans": 0.0005,
+      "keypoint_2d": 0.1,
+      "keypoint_3d": 0.25,
+      "silhouette": 0.0,
+      "joint_angle_regularization": 0.001,
+      "limb_scale_regularization": 0.1,
+      "limb_trans_regularization": 1,
+      "joint_limit_regularization": 0.1,
+      "joint_twist_regularization": 0.1
+    },
+    "curriculum_stages": {
+      "20": {
+        "keypoint_3d": 0.5,
+        "joint_angle_regularization": 0.0001
+      },
+      "50": {
+        "keypoint_3d": 1,
+        "joint_angle_regularization": 1e-05
+      },
+      "60": {
+        "keypoint_3d": 2,
+        "joint_angle_regularization": 1e-06,
+        "limb_scale_regularization": 0.001,
+        "limb_trans_regularization": 0.5
+      },
+      "120": {
+        "keypoint_3d": 2,
+        "joint_angle_regularization": 1e-06,
+        "limb_scale_regularization": 0.0005,
+        "limb_trans_regularization": 0.5
+      },
+      "200": {
+        "keypoint_3d": 2,
+        "joint_angle_regularization": 1e-06,
+        "limb_scale_regularization": 0.0001,
+        "limb_trans_regularization": 0.5
+      },
+      "250": {
+        "keypoint_3d": 2,
+        "joint_angle_regularization": 1e-06,
+        "limb_scale_regularization": 5e-05,
+        "limb_trans_regularization": 0.5
+      },
+      "300": {
+        "keypoint_3d": 2,
+        "joint_angle_regularization": 5e-07,
+        "limb_scale_regularization": 5e-05,
+        "limb_trans_regularization": 0.5
+      },
+      "400": {
+        "keypoint_3d": 2,
+        "joint_angle_regularization": 2e-07,
+        "limb_scale_regularization": 1e-05,
+        "limb_trans_regularization": 0.5
+      }
+    }
+  },
+  "scale_trans_beta": {
+    "mode": "separate"
+  },
+  "mesh_scaling": {
+    "allow_mesh_scaling": true,
+    "init_mesh_scale": 1.0,
+    "use_log_scale": true
+  },
+  "augmentation": {
+    "enabled": true,
+    "geometric_enabled": false,
+    "color_jitter_brightness": 0.2,
+    "color_jitter_contrast": 0.2,
+    "color_jitter_saturation": 0.15,
+    "gaussian_noise_std": 0.015,
+    "gaussian_blur_prob": 0.3,
+    "gaussian_blur_kernel_range": [
+      3,
+      7
+    ],
+    "random_erasing_prob": 0.2,
+    "random_erasing_scale_range": [
+      0.02,
+      0.1
+    ],
+    "crop_jitter_fraction": 0.0,
+    "scale_jitter_range": [
+      0.9,
+      1.1
+    ]
+  },
+  "joint_importance": {
+    "enabled": true,
+    "important_joint_names": [
+      "l_1_pt_l",
+      "l_2_pt_l",
+      "l_3_pt_l",
+      "l_1_pt_r",
+      "l_2_pt_r",
+      "l_3_pt_r"
+    ],
+    "weight_multiplier": 10.0
+  },
+  "ignored_joint_locations": {
+    "enabled": true,
+    "ignored_joint_names": []
+  },
+  "output": {
+    "checkpoint_dir": "/hpcwork/rwth2151/runs/sticks_mono_fold2/checkpoints",
+    "plots_dir": "/hpcwork/rwth2151/runs/sticks_mono_fold2/plots",
+    "visualizations_dir": "/hpcwork/rwth2151/runs/sticks_mono_fold2/vis",
+    "train_visualizations_dir": "/hpcwork/rwth2151/runs/sticks_mono_fold2/vis_train",
+    "save_checkpoint_every": 5,
+    "generate_visualizations_every": 5,
+    "plot_history_every": 5,
+    "num_visualization_samples": 5
+  },
+  "training": {
+    "batch_size": 64,
+    "num_epochs": 650,
+    "seed": 42,
+    "rotation_representation": "6d",
+    "num_workers": 12,
+    "pin_memory": true,
+    "prefetch_factor": 4,
+    "resume_checkpoint": null,
+    "use_gt_camera_init": false,
+    "use_mixed_precision": false,
+    "gradient_accumulation_steps": 1
+  }
+}

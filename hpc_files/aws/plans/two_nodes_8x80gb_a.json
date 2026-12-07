@@ -1,0 +1,26 @@
+{
+  "name": "two_nodes_8x80gb_a",
+  "description": "Node A of two with 8 GPUs of 80 GB: the monocular run. About 24 h on 8 x H100.",
+  "gpus": 8,
+  "gpu_mem_gib": 80,
+  "stages": [
+    [
+      {
+        "run": "sticks_mono_fold2",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 32,
+        "gradient_accumulation_steps": 1
+      }
+    ]
+  ]
+}
