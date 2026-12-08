@@ -1,0 +1,9 @@
+{
+  "name": "prepare_env",
+  "description": "As prepare, without the input check: builds and caches the conda environment and the ViT-L weights. For a first node while the inputs are still uploading; run prepare afterwards.",
+  "gpus": 0,
+  "stages": [],
+  "prepare_commits": [
+    "989989b73b312954507859c34852fed707d5c576"
+  ]
+}

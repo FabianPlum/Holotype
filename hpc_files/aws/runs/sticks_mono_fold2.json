@@ -1,0 +1,24 @@
+{
+  "name": "sticks_mono_fold2",
+  "description": "Run 1: stick monocular model, blocked fold 2, from ImageNet ViT-L (650 epochs)",
+  "commit": "989989b73b312954507859c34852fed707d5c576",
+  "trainer": "smal_fitter.neuralSMIL.train_smil_regressor",
+  "resume_flag": "--checkpoint",
+  "accumulation": false,
+  "config": "sticks_mono_fold2.json",
+  "config_md5": "792d23a3a8e845e401cf5bef96d04aa3",
+  "inputs": {
+    "smal_model.smal_file": "models/SMILy_STICK_limits_v1_1.pkl",
+    "dataset.data_path": "datasets/SMILySTICKS_centred_reprojected_FIXED_raw2d.h5"
+  },
+  "resume_from": null,
+  "samples_per_step": 256,
+  "images_per_sample": 1,
+  "first_lr": 2e-05,
+  "first_backbone_lr": 2e-06,
+  "last_epoch": 649,
+  "bench": {
+    "batch_size": 8,
+    "num_workers": 6
+  }
+}

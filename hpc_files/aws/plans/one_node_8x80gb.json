@@ -1,0 +1,88 @@
+{
+  "name": "one_node_8x80gb",
+  "description": "All five runs on one node with 8 GPUs of 80 GB (p5.48xlarge, p4de.24xlarge). About 57 h on 8 x H100.",
+  "gpus": 8,
+  "gpu_mem_gib": 80,
+  "stages": [
+    [
+      {
+        "run": "sticks_fold2_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "port": 29500,
+        "batch_size": 32,
+        "gradient_accumulation_steps": 2
+      },
+      {
+        "run": "sticks_random_cooldown",
+        "gpus": [
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29501,
+        "batch_size": 32,
+        "gradient_accumulation_steps": 2
+      }
+    ],
+    [
+      {
+        "run": "sticks_mono_fold2",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 32,
+        "gradient_accumulation_steps": 1
+      }
+    ],
+    [
+      {
+        "run": "mouse_fold2_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 8,
+        "gradient_accumulation_steps": 1
+      }
+    ],
+    [
+      {
+        "run": "mouse_random_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 8,
+        "gradient_accumulation_steps": 1
+      }
+    ]
+  ]
+}

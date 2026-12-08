@@ -1,0 +1,75 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Cost alert for Holotype training on EC2 - one monthly budget for the whole account that mails at 50, 80 and 100
+  percent of its limit. Alerts only. Deployed in us-east-1, the Region whose CloudFormation can create budgets,
+  whatever Region the nodes run in.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: account-wide monthly cost budget -> e-mail
+    must:
+      - deploy in us-east-1 (AWS::Budgets::Budget cannot be created by CloudFormation in us-east-2)
+    ref:
+      - at: hpc_files/aws/README.md
+        has: runbook (holotype_aws.py deploy-budget)
+
+Parameters:
+  BudgetEmail:
+    Type: String
+    AllowedPattern: "[^@ ]+@[^@ ]+"
+    Description: Address the alerts go to.
+  BudgetLimitUsd:
+    Type: Number
+    Default: 3000
+    MinValue: 1
+    Description: Monthly cost at which the alerts fire (50, 80 and 100 percent). Alerts only - nothing is stopped.
+
+Resources:
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          an 8-GPU node costs tens of dollars per hour - mail at 50, 80 and 100 percent of the monthly limit.
+          Alerts only. Budgets see costs with a delay of hours, so this does not replace the nodes' own
+          scale-to-zero. Credits and refunds are left out of the count - with them in, usage paid by promotional
+          credits would count as zero and the alert could never fire.
+        must:
+          - IncludeCredit and IncludeRefund stay false
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+        CostTypes:
+          IncludeCredit: false
+          IncludeRefund: false
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail

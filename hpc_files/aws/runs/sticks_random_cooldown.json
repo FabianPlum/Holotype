@@ -1,0 +1,23 @@
+{
+  "name": "sticks_random_cooldown",
+  "description": "Run 3: stick multi-view cooldown, random split, epochs 600-749",
+  "commit": "40d6cfc4cc826ca6d4935c48e49f2f7759c6b92b",
+  "trainer": "smal_fitter.neuralSMIL.train_multiview_regressor",
+  "resume_flag": "--resume_checkpoint",
+  "accumulation": true,
+  "config": "sticks_random_cooldown.json",
+  "config_md5": "2ce7f88829174f9da392edd5f2ea2824",
+  "inputs": {
+    "smal_model.smal_file": "models/SMILy_STICK.pkl",
+    "dataset.data_path": "datasets/SMILySTICKS_centred_reprojected_FIXED_raw2d.h5"
+  },
+  "resume_from": "checkpoints/stick_random/checkpoint_epoch_0599.pth",
+  "samples_per_step": 256,
+  "images_per_sample": 5,
+  "first_lr": 1e-05,
+  "last_epoch": 749,
+  "bench": {
+    "batch_size": 8,
+    "num_workers": 6
+  }
+}

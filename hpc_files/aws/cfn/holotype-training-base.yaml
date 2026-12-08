@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Shared resources for Holotype training on EC2 - one private S3 bucket that holds every input and result, and the
+  role and security group of the GPU nodes. Nodes are disposable and keep nothing; the bucket is the only state.
+  The cost alert is a stack of its own (holotype-training-budget, us-east-1).
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: workstation stages inputs -> bucket <- nodes (holotype-training-node stacks) read inputs, write results
+    must:
+      - bucket stays private - the mouse dataset holds unpublished recordings of a collaborating lab
+      - node stacks must be named holotype-node-* - the node role may only scale groups with that name prefix
+    ref:
+      - at: hpc_files/aws/README.md
+        has: runbook, store layout, plan and run-spec formats
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC of the nodes (the default VPC is fine - nodes need outbound internet only).
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          single store for inputs (58 GB), code, caches and results (about 825 GB if every checkpoint of the five
+          runs is kept). Versioned so an overwritten status or log, or a result deleted with holotype_aws.py reset,
+          can be recovered; old versions go after 7 days. Kept when the stack is deleted, except when the stack's
+          first create rolls back (the bucket is empty then).
+        must:
+          - no public access, no ACLs - unpublished collaborator data inside
+          - no lifecycle rule may expire current objects - checkpoints are the result of days of GPU time
+        mutable: change-with-constraints
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 3
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            ExpiredObjectDeleteMarker: true
+      Tags:
+        - Key: Project
+          Value: holotype
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: refuse plain-HTTP requests
+        must:
+          - keep the aws:SecureTransport deny
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt DataBucket.Arn
+              - !Sub "${DataBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  NodeRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          what a node may do - read and write the bucket, be reached through Session Manager (no SSH, no key pairs),
+          and set its own Auto Scaling group to zero when its plan has ended. No s3:DeleteObject, so a node cannot
+          remove results.
+        must:
+          - autoscaling permission limited to groups named holotype-node-*
+          - no delete permission on the bucket
+        mutable: review-required
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: holotype-node-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:GetBucketLocation
+                Resource: !GetAtt DataBucket.Arn
+              - Sid: ReadWriteObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub "${DataBucket.Arn}/*"
+        - PolicyName: holotype-node-scale-to-zero
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SetOwnGroupCapacity
+                Effect: Allow
+                Action: autoscaling:SetDesiredCapacity
+                Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/holotype-node-*"
+      Tags:
+        - Key: Project
+          Value: holotype
+
+  NodeInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: hands the node role to the launch template of every node stack (output NodeInstanceProfileArn)
+        must:
+          - NodeRole stays its only role
+    Properties:
+      Roles:
+        - !Ref NodeRole
+
+  NodeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: nodes only make outbound connections (S3, conda channels, Hugging Face, Systems Manager)
+        must:
+          - no ingress rules - access is through Session Manager
+    Properties:
+      GroupDescription: Holotype training nodes - no inbound access, outbound only
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Project
+          Value: holotype
+
+Outputs:
+  BucketName:
+    Description: Bucket that holds inputs and results
+    Value: !Ref DataBucket
+  NodeInstanceProfileArn:
+    Description: Instance profile of the nodes
+    Value: !GetAtt NodeInstanceProfile.Arn
+  NodeSecurityGroupId:
+    Description: Security group of the nodes
+    Value: !GetAtt NodeSecurityGroup.GroupId

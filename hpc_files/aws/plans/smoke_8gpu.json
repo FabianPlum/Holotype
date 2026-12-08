@@ -1,0 +1,121 @@
+{
+  "name": "smoke_8gpu",
+  "description": "Functional test of an 8-GPU node with 80 GB GPUs before a real plan: two epochs of each kind of run on a sliver of the data, the cooldowns at their real per-GPU batch sizes and the monocular run at 64 per GPU on 4 GPUs (its real 256 samples per step; its world size of 8 is first seen in the real run), with the periodic visualisations switched on, then four benchmarks: the starting checkpoints of the stick and mouse cooldowns, whose validation numbers are known from the workstation, the stick cooldown's smoke model (e0601, written on this node: it should score about as e0599) and the monocular smoke model. Every job ends FAILED after one launch without a new checkpoint and is killed after 20 min (benchmarks 30 min) of silent log: a smoke hang should cost minutes, and any relaunch fails the smoke anyway. Results go to results/smoke_* and results/bench/. `holotype_aws.py reset --plan smoke_8gpu --yes` clears them, benchmarks included, before a repeat.",
+  "gpus": 8,
+  "gpu_mem_gib": 80,
+  "stages": [
+    [
+      {
+        "run": "sticks_fold2_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "port": 29500,
+        "batch_size": 32,
+        "gradient_accumulation_steps": 2,
+        "smoke": true,
+        "max_restarts": 0,
+        "stall_minutes": 20,
+        "overrides": {
+          "training.num_epochs": 602,
+          "dataset.train_sub_sampling": 0.02,
+          "output.save_checkpoint_every": 1,
+          "output.generate_visualizations_every": 1
+        }
+      },
+      {
+        "run": "sticks_mono_fold2",
+        "gpus": [
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29501,
+        "batch_size": 64,
+        "gradient_accumulation_steps": 1,
+        "smoke": true,
+        "max_restarts": 0,
+        "stall_minutes": 20,
+        "overrides": {
+          "training.num_epochs": 2,
+          "dataset.train_sub_sampling": 0.004,
+          "output.save_checkpoint_every": 1,
+          "output.generate_visualizations_every": 1
+        }
+      }
+    ],
+    [
+      {
+        "run": "mouse_fold2_cooldown",
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "port": 29500,
+        "batch_size": 8,
+        "gradient_accumulation_steps": 1,
+        "smoke": true,
+        "max_restarts": 0,
+        "stall_minutes": 20,
+        "overrides": {
+          "training.num_epochs": 302,
+          "dataset.dataset_fraction": 0.05,
+          "output.save_checkpoint_every": 1,
+          "output.generate_visualizations_every": 1
+        }
+      }
+    ],
+    [
+      {
+        "bench": "sticks_fold2_cooldown",
+        "checkpoint": "inputs/checkpoints/stick_blocked/checkpoint_epoch_0599.pth",
+        "split": "val",
+        "gpus": [
+          0
+        ],
+        "max_restarts": 0,
+        "stall_minutes": 30
+      },
+      {
+        "bench": "sticks_mono_fold2",
+        "checkpoint": "results/smoke_sticks_mono_fold2/checkpoints/checkpoint_epoch_1.pth",
+        "split": "val",
+        "gpus": [
+          1
+        ],
+        "max_restarts": 0,
+        "stall_minutes": 30
+      },
+      {
+        "bench": "sticks_fold2_cooldown",
+        "checkpoint": "results/smoke_sticks_fold2_cooldown/checkpoints/checkpoint_epoch_0601.pth",
+        "split": "val",
+        "gpus": [
+          2
+        ],
+        "max_restarts": 0,
+        "stall_minutes": 30
+      },
+      {
+        "bench": "mouse_fold2_cooldown",
+        "checkpoint": "inputs/checkpoints/mouse_blocked/checkpoint_epoch_0299.pth",
+        "split": "val",
+        "gpus": [
+          3
+        ],
+        "max_restarts": 0,
+        "stall_minutes": 30
+      }
+    ]
+  ]
+}
