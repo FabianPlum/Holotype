@@ -48,6 +48,9 @@ SETTLE_SECONDS = 20  # a checkpoint of a live job is uploaded once it has not ch
 MAX_RESTARTS = 2  # relaunches without a new checkpoint before a job is marked FAILED
 STALL_MINUTES = 45  # a live job whose log has not grown for this long is killed and relaunched
 BENCH_STALL_MINUTES = 120  # the same for a benchmark, whose loop prints nothing (mouse test sets: ~30 min)
+# A plan job may set its own "max_restarts" and "stall_minutes" (the smoke plans do: a hang there should cost minutes,
+# not the hours the real runs may wait out).
+GPU_WAIT_TRIES, GPU_WAIT_SECONDS = 10, 30  # fewer GPUs than the plan needs at boot: wait for the driver and NVSwitch
 MAX_SUPERVISION_ERRORS = 20  # failed looks at a job in a row (store unreachable, ...) before an ended job is given up
 COMMAND_TIMEOUT = 3600  # seconds after which a helper command (aws, tar, ...) counts as hung
 RETRY_TRIES, RETRY_SECONDS = 6, 60  # store calls outside the looks at jobs, and the final scale-to-zero
@@ -400,6 +403,8 @@ def check_plan(plan, specs):
             raise ValueError(f"stage {index}: two jobs share a rendezvous port ({ports})")
         for job in stage:
             spec = specs[job.get("run") or job["bench"]]
+            if job.get("max_restarts", 0) < 0 or job.get("stall_minutes", 1) <= 0:
+                raise ValueError(f"{job_name(job)}: max_restarts must be at least 0 and stall_minutes above 0")
             if "run" in job:
                 check_job(spec, job, plan.get("gpu_mem_gib"))
             elif len(job["gpus"]) != 1 or job["split"] not in ("val", "test"):
@@ -555,8 +560,12 @@ class Job:
         self.log_size, self.log_grew = 0, time.time()
         self.facts, self.problems, self.pace = {}, [], []
         self.earlier = []  # how earlier launches ended, kept as problems: a job that is relaunched is not healthy
+        self.max_restarts = job.get("max_restarts", MAX_RESTARTS)
+        self.stall_minutes = job.get("stall_minutes", STALL_MINUTES if self.is_train else BENCH_STALL_MINUTES)
         overrides = job.get("overrides") or {}
-        if "training.num_epochs" in overrides:  # a smoke job: its own last epoch, not the real run's
+        if not self.is_train:  # a benchmark has no epochs
+            self.last_epoch = None
+        elif "training.num_epochs" in overrides:  # a smoke job: its own last epoch, not the real run's
             self.last_epoch = overrides["training.num_epochs"] - 1
         else:
             self.last_epoch = spec.get("last_epoch")
@@ -680,6 +689,8 @@ class Job:
             PATH=os.path.dirname(self.node.python) + os.pathsep + environment.get("PATH", ""),
             HOLOTYPE_LAUNCH=self.marker(),  # inherited by every process of the launch, see kill()
         )
+        # A smoke job logs NCCL's topology and transports (P2P over NVSwitch expected; SHM or a net plugin would show)
+        environment.setdefault("NCCL_DEBUG", "INFO" if self.job.get("smoke") else "WARN")
         environment.update(self.node.extra_env)
         command = self.command()
         with open(self.log_path, "w") as output:
@@ -826,7 +837,7 @@ class Job:
         if self.is_train:  # once the node is going away, do not wait for a checkpoint to settle
             self.upload_checkpoints(settled=bool(self.node.leaving))
         size = os.path.getsize(self.log_path)
-        limit = STALL_MINUTES if self.is_train else BENCH_STALL_MINUTES
+        limit = self.stall_minutes
         if size != self.log_size:
             self.log_size, self.log_grew = size, time.time()
         elif code is None and time.time() - self.log_grew > limit * 60:
@@ -853,7 +864,7 @@ class Job:
         if self.node.leaving:  # ended with the node, or about to: not this job's failure
             return "interrupted", f"exit code {code} while the node was stopping"
         self.restarts = 0 if self.progress > self.progress_at_launch else self.restarts + 1
-        return ("failed" if self.restarts > MAX_RESTARTS else "restart"), f"exit code {code}"
+        return ("failed" if self.restarts > self.max_restarts else "restart"), f"exit code {code}"
 
     def finish(self, code):
         """The process has ended. Its end is judged once; if recording the result in the store fails, the error
@@ -1029,8 +1040,21 @@ class Node:
         run([mamba, "create", "-y", "-p", ENV_PREFIX, "-f", unnamed], env=environment)
 
     def check_env(self, gpus_needed):
-        output = run([self.python, "-c", CHECK_ENV])
-        found = json.loads(output[output.index("ENV ") + 4 :].splitlines()[0])
+        for attempt in range(1, GPU_WAIT_TRIES + 2):
+            output = run([self.python, "-c", CHECK_ENV])
+            found = json.loads(output[output.index("ENV ") + 4 :].splitlines()[0])
+            if found["gpus"] >= gpus_needed or attempt > GPU_WAIT_TRIES or self.leaving:
+                break
+            # Early in a boot the driver may not be up, and on NVSwitch nodes (p4d, p5) CUDA shows no GPU until the
+            # fabric manager has set up the fabric. Only the count is waited for: a wrong version fails below at once.
+            log(f"PyTorch sees {found['gpus']} of {gpus_needed} GPUs, waiting ({attempt}/{GPU_WAIT_TRIES})")
+            if attempt == 1:  # each GPU's "Fabric" section of `nvidia-smi -q`: State, Status
+                lines = self.smi(["-q"])
+                starts = [index for index, line in enumerate(lines) if line.strip() == "Fabric"]
+                log(
+                    f"nvidia-smi -q fabric sections: {[' | '.join(x.strip() for x in lines[i : i + 3]) for i in starts]}"
+                )
+            self.pause(GPU_WAIT_SECONDS)
         log(f"environment: {found}")
         wrong = {
             key: found.get(key) for key, version in EXPECTED_ENV.items() if not str(found.get(key)).startswith(version)
@@ -1066,10 +1090,14 @@ class Node:
         """nvidia-smi's view of the GPUs, or [] if it fails. A faulted GPU can hang nvidia-smi in uninterruptible
         sleep, which subprocess.run would wait on even after a timeout; so it is killed without waiting, and not
         asked again on this node."""
+        query = "index,name,memory.total,memory.used,utilization.gpu"
+        return self.smi([f"--query-gpu={query}", "--format=csv,noheader,nounits"])
+
+    def smi(self, arguments):
+        """nvidia-smi's output lines, or [] if it fails or has hung before (see gpu_report)."""
         if self.smi_hung:
             return []
-        query = "index,name,memory.total,memory.used,utilization.gpu"
-        command = ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"]
+        command = ["nvidia-smi", *arguments]
         try:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except OSError:

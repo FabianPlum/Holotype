@@ -400,6 +400,32 @@ def test_divergence_fails_at_once_and_a_dead_launcher_leaves_no_workers(tmp_path
     assert all(_gone(int(open(p).read())) for p in orphans)
 
 
+def test_a_smoke_job_fails_on_its_first_launch_without_progress_after_waiting_for_the_gpus(
+    tmp_path, monkeypatch, capsys
+):
+    """A plan job's own max_restarts applies (the smoke plans use 0), and a GPU count short at boot is waited for."""
+    store, _, arguments, _ = _node(tmp_path, monkeypatch)
+    results = store / "results" / "run"
+    plan = json.loads((store / "specs" / "plans" / "p.json").read_text())
+    plan["stages"][0][0].update(max_restarts=0, stall_minutes=5)
+    (store / "specs" / "plans" / "p.json").write_text(json.dumps(plan))
+    calls = tmp_path / "check_env_calls"  # the first look at the GPUs finds none, the second finds the one needed
+    check = (
+        "import pathlib; p = pathlib.Path(%r); n = len(p.read_text()) if p.exists() else 0; p.write_text('x' * (n + 1))"
+    )
+    monkeypatch.setattr(hn, "CHECK_ENV", check % str(calls) + "\nprint('ENV {\"gpus\": %d}' % min(n, 1))")
+    monkeypatch.setattr(hn, "GPU_WAIT_SECONDS", 0)
+    fabric = ["GPU 0", "    Fabric", "        State : In Progress"]  # nvidia-smi -q; the GPU report gets nothing
+    monkeypatch.setattr(hn.Node, "smi", lambda self, arguments: fabric if arguments == ["-q"] else [])
+    monkeypatch.setattr(hn.Node, "scale_to_zero", lambda self: None)
+
+    assert hn.main(arguments + ["--env", "FAKE_TRAINER=orphan"]) == 3
+    assert calls.read_text() == "xx"
+    out = capsys.readouterr().out
+    assert "PyTorch sees 0 of 1 GPUs, waiting (1/10)" in out and "Fabric | State : In Progress" in out
+    assert json.loads((results / "FAILED").read_text())["launches"] == 1
+
+
 def test_the_benchmark_wrapper_reaches_the_split_function_of_either_code_generation(tmp_path):
     """The wrapper replaces benchmark_model.split_dataset; the runs' commits call split_dataset_from_settings."""
     code, tool = tmp_path / "code", tmp_path / "tool.py"

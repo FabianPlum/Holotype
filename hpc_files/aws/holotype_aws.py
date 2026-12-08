@@ -512,6 +512,13 @@ def cmd_status(cloud, args):
         )  # fmt: skip
         for group, desired, instance, state in groups or []:
             print(f"group {group}: desired {desired}, instance {instance or '-'} {state or ''}")
+            if desired and not instance:  # why not: the newest launch attempt (no quota yet, no Spot capacity, ...)
+                activity = cloud.call(
+                    "autoscaling", "describe-scaling-activities", "--auto-scaling-group-name", group,
+                    "--max-items", "1", query="Activities[0].[StatusCode, StartTime, StatusMessage]",
+                )  # fmt: skip
+                if activity:
+                    print(f"  newest launch attempt: {activity[0]} at {activity[1]}: {activity[2] or 'no message'}")
     jobs = []
     for key in store.list("specs/plans/"):
         jobs += [node.job_name(job) for job in plan_jobs(json.loads(store.read_text(key)))]

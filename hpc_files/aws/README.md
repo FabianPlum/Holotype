@@ -62,7 +62,7 @@ All commands run from the repository root on the workstation, with a valid login
        python hpc_files/aws/holotype_aws.py deploy-node prep --plan prepare --instance-type m5.xlarge --market on-demand
        python hpc_files/aws/holotype_aws.py start prep        # ends itself; then: status
 
-5. **Smoke test** on the real node type: two epochs of each kind of run on a sliver of data, then two benchmarks.
+5. **Smoke test** on the real node type: two epochs of each kind of run on a sliver of data, then four benchmarks.
    The cooldowns run at their real per-GPU batch sizes; run 1 runs at 64 per GPU on 4 GPUs, the same 256 samples
    per step as its 32 x 8 in the real plans (its world size of 8 is first seen in the real run). `smoke_8gpu` is
    for 80 GB GPUs, `smoke_8gpu_40gb` for 40 to 48 GB.
@@ -71,15 +71,41 @@ All commands run from the repository root on the workstation, with a valid login
        python hpc_files/aws/holotype_aws.py start a
        python hpc_files/aws/holotype_aws.py status --tail
 
+   Every smoke job is marked `FAILED` after one launch without a new checkpoint and killed after 20 minutes of
+   silent log (benchmarks 30): a hang costs minutes, not the hours a real run may wait out.
+
    It has passed when
-   - every job is `DONE` with `launches 1` and without a `CHECK:` line. A relaunch is reported as a `CHECK:` line
-     ("launch N ended with ..."), so a trainer that crashes after each checkpoint, e.g. in its plots, cannot pass.
-     The one exception is a trainer you end by hand to see a resume (through Session Manager, while it runs).
-   - each training job's plots exist for both epochs under `results/smoke_*/files/`,
-   - the e0599 benchmark (`results/bench/sticks_fold2_cooldown/e0599_val/files/out/benchmark_*/benchmark_report.txt`)
-     shows `Val: 5064`, MPJPE about 2.063 mm and PCK@5px about 0.479 (native, reprojected labels), as on the
-     workstation; small differences from the GPU type are expected,
+   - every job is `DONE` with `launches 1` and without a `CHECK:` line, and each job's `results/<job>/files/logs/`
+     holds exactly one `*_launch*.log`. A relaunch is reported as a `CHECK:` line ("launch N ended with ..."), so a
+     trainer that crashes after each checkpoint, e.g. in its plots, cannot pass. A Spot replacement counts launches
+     from 1 again, so only the log files show a crash before it. The one exception is a trainer you end by hand to
+     see a resume (through Session Manager, while it runs).
+   - each training job's visualisation folders (`vis*` under `results/smoke_*/files/`) hold output for both epochs
+     and its final plots (`plots*/final_*.png`) exist. The smoke runs too few epochs for a periodic history plot,
+   - the benchmark reports (`results/bench/<run>/<job>/files/out/benchmark_*/benchmark_report.txt`; each says
+     "TEST SPLIT" in its heading and lists all three split sizes even when it scores val, as the wrapper documents)
+     match the workstation. Counts that depend only on the labels must match exactly; the metrics may move in the
+     third decimal (the workstation ran torch 2.1.1 and pytorch3d 0.7.7 on an RTX 4090), and a larger difference
+     means looking before the real runs, not a failed smoke by itself:
+
+     | Job | `Test:` (scored) | 2D joint errors count | 3D samples with GT / 3D joint errors | MPJPE | PCK@5px native |
+     |---|---|---|---|---|---|
+     | `sticks_fold2_cooldown/e0599_val` | 5064 | 1061592 | 5064 / 212517 | 2.0634 mm | 0.4786 |
+     | `mouse_fold2_cooldown/e0299_val` | 2250 | 488407 | 2250 / 60276 | printed `0.0063` (the merged mouse file is in metres) | 0.4775 |
+     | `sticks_fold2_cooldown/e0601_val` | 5064 | 1061592 | 5064 / 212517 | about e0599's: the smoke's few steps at the cooldown's learning rate move it far less than the 0.1 to 0.4 mm between neighbouring main-run checkpoints | about e0599's |
+
+     (Workstation references: `diagnostics/results_wrapup_2026-11/bench/stick_blocked_e0599_val/` and
+     `bench_mouse_bs1/mouse_blocked_e0299_val/`.) e0601 is the only benchmark of a multi-view model trained on
+     the node; clearly worse than e0599 means looking at the cooldown's log before starting the real runs.
    - `nodes/a/holotype-node.log` shows PyTorch 2.3.1, CUDA 11.8 and pytorch3d 0.7.8, and the node has ended itself.
+
+   Also look at, while it runs or after:
+   - the smoke trainers run with `NCCL_DEBUG=INFO` (real runs: `WARN`). Their logs should show NCCL's channels
+     `via P2P` between the GPUs (NVSwitch); `via SHM` or a `NET/Plugin` loaded would explain a slow or hanging run.
+   - through Session Manager: `systemctl show holotype-node -p TasksMax` (thousands of OpenCV threads run under the
+     unit: it should be in the hundreds of thousands), and the CPU the system's own daemons use with the trainers
+     left out (`top -b -n 1`): the idle alarm fires below 0.25% of 192 vCPUs, i.e. 0.48 vCPU, and the smoke never
+     idles long enough to test that on this node type.
 
    Before a repeat, clear the old results of every job of the plan, benchmarks included: a job with a marker is
    skipped, and one without resumes from its newest stored checkpoint.
@@ -153,6 +179,8 @@ The supervisor refuses a plan in which `batch_size` x GPUs x accumulation differ
 `samples_per_step` (256 for the stick runs, 64 for the mouse runs), in which a GPU or port is used twice in a
 stage, or whose estimated memory (7.25 GiB + 0.325 GiB per image in the per-GPU batch) exceeds 90% of the GPUs'.
 A job marked `"smoke": true` may override config keys and is exempt from the samples-per-step rule.
+Any job may set `"max_restarts"` (default 2: three launches without a new checkpoint) and `"stall_minutes"`
+(default 45, for a benchmark 120); the smoke plans set 0 and 20 (benchmarks 30).
 
 The monocular run's commit (989989b7) ignores `gradient_accumulation_steps`, so its spec has
 `"accumulation": false` and plans must reach 256 with batch size and GPU count alone.
@@ -166,7 +194,9 @@ its 2D PCK exists only as the aggregate in `benchmark_report.txt`, so per-sample
 ## What the supervisor does
 
 - Restores the conda environment (`hpc_files/claix/environment_claix.yml`, the stack validated on CLAIX) from the
-  bucket's cache to `/opt/holotype/env`, or builds it with micromamba and caches it. Checks the versions.
+  bucket's cache to `/opt/holotype/env`, or builds it with micromamba and caches it. Checks the versions, and
+  waits up to five minutes for the GPUs the plan needs (on NVSwitch nodes CUDA sees none until the fabric manager
+  is done), logging `nvidia-smi -q`'s fabric state.
 - Downloads each input once and checks its sha256. Unpacks the code archive of the run's commit.
 - Writes the run's config: the CLAIX config with this node's paths, the job's batch size and accumulation, and
   nothing else changed. Fails the job if a path of another machine is left.
@@ -179,7 +209,7 @@ its 2D PCK exists only as the aggregate in `benchmark_report.txt`, so per-sample
   replicas out of sync, wrong or missing resume, wrong world size, a rank that did not join NCCL or a fall-back
   to gloo, wrong first learning rate (head and, for run 1, backbone). Problems are reported, not acted on.
 - Relaunches a job that exits or whose log is silent for 45 minutes (120 for a benchmark, whose loop prints
-  nothing). Every relaunch is kept as a problem in the status and the marker ("launch N ended with ..."). Three
+  nothing; a plan may set other limits per job, see Plans). Every relaunch is kept as a problem in the status and the marker ("launch N ended with ..."). Three
   launches in a row without a new checkpoint, or a run the trainer stopped as diverged, mark it `FAILED`. A job is
   `DONE` when its `final_model.pth` is in the bucket; a trainer that fails after writing it is reported as a
   problem on the marker. Markers are files in `results/<run>/`; a node skips jobs that have one.
@@ -205,7 +235,10 @@ node's status. When the instance is stopped, it ends the trainers, saves what th
 and leaves the group's capacity at 1, so the group launches a replacement that resumes each job from its newest
 stored checkpoint. At most the epochs since the last periodic checkpoint are lost (five with the shipped
 configs). If the plan's last jobs end within the notice window, the plan ends normally and the group goes to 0.
-An instance still running ten minutes after a notice carries on as if there had been none.
+An instance still running ten minutes after a notice carries on as if there had been none. Two rare cases of a
+notice that is not followed by the termination are not handled: a notice standing when a stage ends ends the plan
+as `stopped` (the idle alarm then ends the node; `start` resumes the plan), and a job that ended during the notice
+stays `interrupted` (also resumed by the next `start`).
 
 ## Dry run without AWS
 
