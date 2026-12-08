@@ -19,7 +19,7 @@ Written here:
   results/<job>/checkpoints/  every complete periodic checkpoint and final_model.pth
   results/<job>/files/        the localised config, logs/ (one per launch), training history, plots
   results/<job>/status.json   state, epoch, health checks; DONE or FAILED beside it once the job has ended
-  nodes/<node>/               status.json, supervisor.log
+  nodes/<node>/               status.json, holotype-node.log (this supervisor), holotype-bootstrap.log (boot script)
 
 See hpc_files/aws/README.md for the plan and run-spec formats and the runbook.
 """
