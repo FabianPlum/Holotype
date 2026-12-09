@@ -69,7 +69,22 @@ from smal_fitter.neuralSMIL.data_splits import (
     split_dataset,
     tag_output_dir,
 )
-from smal_fitter.neuralSMIL.ddp_utils import any_rank, check_replicas, ddp_forward, reaches_parameters, zero_loss
+from smal_fitter.neuralSMIL.ddp_utils import (
+    any_rank,
+    check_replicas,
+    ddp_forward,
+    reaches_parameters,
+    train_loader_generator,
+    zero_loss,
+)
+from smal_fitter.neuralSMIL.training_guards import (
+    TrainingDiverged,
+    grad_norm_stats,
+    grad_norm_summary,
+    save_atomically,
+    step_if_finite,
+    update_skip_streak,
+)
 from smal_fitter.fitter import SMALFitter
 from smal_fitter.Unreal2Pytorch3D import return_placeholder_data
 import config
@@ -444,7 +459,9 @@ def create_fractional_train_loader_sv(
     Returns a DataLoader over a deterministic random `train_sub_sampling` subset of
     `train_set`, re-sampled each epoch via seed `seed + epoch` (so all DDP ranks
     agree on the subset). Returns `None` when `train_sub_sampling >= 1.0` so the
-    caller falls back to the full-dataset loader.
+    caller falls back to the full-dataset loader. Under DDP the workers' own random
+    draws (augmentation) are seeded per rank and epoch, see
+    ddp_utils.train_loader_generator; without DDP the loader keeps the default generator.
     """
     if train_sub_sampling >= 1.0:
         return None
@@ -461,6 +478,7 @@ def create_fractional_train_loader_sv(
         num_workers=num_workers,
         pin_memory=pin_memory,
         collate_fn=collate_fn,
+        generator=train_loader_generator(seed, epoch, is_distributed),
     )
     if num_workers > 0:
         loader_kwargs["prefetch_factor"] = prefetch_factor
@@ -470,6 +488,17 @@ def create_fractional_train_loader_sv(
         sampler.set_epoch(epoch)
         return DataLoader(epoch_subset, sampler=sampler, **loader_kwargs)
     return DataLoader(epoch_subset, shuffle=True, **loader_kwargs)
+
+
+def _group_learning_rate(group_name, scheduled_lr, backbone_lr_mult, scale_backbone):
+    """The learning rate of an optimizer parameter group at the curriculum's scheduled rate.
+
+    With scale_backbone (single-view-from-multiview training with an unfrozen backbone) the group named "backbone"
+    trains at scheduled_lr * backbone_lr_mult, as in the multi-view trainer. Every other group (the head's:
+    "transformer_head", or the MLP head's layers) trains at the scheduled rate, and so does the backbone otherwise.
+    The names are SMILImageRegressor.get_trainable_parameters()'s.
+    """
+    return scheduled_lr * backbone_lr_mult if scale_backbone and group_name == "backbone" else scheduled_lr
 
 
 def _training_step(model, x_data_batch, y_data_batch, loss_weights):
@@ -489,7 +518,19 @@ def _training_step(model, x_data_batch, y_data_batch, loss_weights):
     return loss, {k: v.detach() if torch.is_tensor(v) else v for k, v in loss_components.items()}
 
 
-def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_weights, is_distributed=False, rank=0):
+def train_epoch(
+    model,
+    train_loader,
+    optimizer,
+    criterion,
+    device,
+    epoch,
+    loss_weights,
+    is_distributed=False,
+    rank=0,
+    skip_streak=0,
+    clip_norm=1.0,
+):
     """
     Train the model for one epoch using batch processing.
 
@@ -501,13 +542,25 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
         device: PyTorch device
         epoch: Current epoch number
         loss_weights: Dictionary of loss weights for different components
+        is_distributed: Whether using DDP
+        rank: Process rank
+        skip_streak: Consecutive skipped optimizer steps at the end of the previous epoch (see
+            training_guards.update_skip_streak)
+        clip_norm: Gradient norm that every optimizer step is clipped to (0 = no clipping); main() passes the
+            config's optimizer.gradient_clip_norm
 
     Returns:
-        Tuple of (average training loss, average parameter errors)
+        Tuple of (average training loss, average parameter errors, step statistics). The step statistics hold the
+        skipped optimizer steps of this epoch, the skip_streak to pass to the next epoch, and the pre-clip gradient
+        norms (training_guards.grad_norm_stats). Raises TrainingDiverged when
+        training_guards.MAX_CONSECUTIVE_SKIPPED_STEPS optimizer steps in a row were skipped.
     """
     model.train()
     total_loss = 0.0
     num_batches = 0
+    skipped_steps = 0  # optimizer steps dropped because the gradients were not finite
+    nonfinite_batches = 0  # batches whose loss was not finite (left out of the epoch averages)
+    grad_norms = []  # pre-clip gradient norm of every step taken (the epoch summary prints mean, max and clipped steps)
 
     # Track parameter-specific errors
     param_errors = {}
@@ -518,7 +571,6 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
     else:
         pbar = tqdm(train_loader, desc=f"Epoch {epoch}")
 
-    base_model = model.module if is_distributed else model
     param_device = next(model.parameters()).device
     for batch_idx, (x_data_batch, y_data_batch) in enumerate(pbar):
         try:
@@ -535,18 +587,25 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
             if not (any_rank(has_data, param_device) if is_distributed else has_data):
                 continue
 
-            # Gradient clipping to prevent instability
-            # Use very aggressive clipping for transformer decoder to prevent gradient explosion
-            max_norm = 0.1 if base_model.head_type == "transformer_decoder" else 1.0
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_norm)
-
-            # Update parameters
-            optimizer.step()
+            # Clip and update parameters, unless the gradients are not finite: one such step would turn every weight
+            # into NaN. Under DDP the gradients are all-reduced, so every rank takes the same branch.
+            step_taken = step_if_finite(model, optimizer, clip_norm, grad_norms)
+            if not step_taken:
+                skipped_steps += 1
+                if rank == 0 and (skipped_steps <= 5 or skipped_steps % 50 == 0):
+                    print(
+                        f"Warning: non-finite gradients after mini-batch {batch_idx}, optimizer step skipped"
+                        f" ({skipped_steps} this epoch)"
+                    )
+            skip_streak = update_skip_streak(skip_streak, step_taken, epoch, batch_idx)
             if not has_data:
                 continue
 
-            # Record loss and parameter errors
+            # Record loss and parameter errors; a non-finite batch would make the epoch average NaN
             batch_loss = loss.item()
+            if not np.isfinite(batch_loss):
+                nonfinite_batches += 1
+                continue
             total_loss += batch_loss
             num_batches += 1
 
@@ -560,6 +619,8 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
             if not (is_distributed and rank != 0):
                 pbar.set_postfix({"Loss": f"{batch_loss:.6f}"})
 
+        except TrainingDiverged:
+            raise
         except Exception as e:
             print(f"Error processing batch {batch_idx}: {e}")
             import traceback
@@ -576,6 +637,10 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
                 torch.cuda.empty_cache()
             continue
 
+    if rank == 0 and (nonfinite_batches or skipped_steps):
+        print(
+            f"Warning: epoch {epoch}: {nonfinite_batches} non-finite training batches, {skipped_steps} optimizer steps skipped"
+        )
     # The replicas must be identical after synchronised updates; a difference means the gradients were not all-reduced
     if is_distributed:
         check_replicas(model, epoch, rank)
@@ -585,7 +650,10 @@ def train_epoch(model, train_loader, optimizer, criterion, device, epoch, loss_w
     for param_name in param_errors:
         avg_param_errors[param_name] = param_errors[param_name] / max(num_batches, 1)
 
-    return total_loss / max(num_batches, 1), avg_param_errors
+    step_stats = {"skipped_steps": skipped_steps, "skip_streak": skip_streak, **grad_norm_stats(grad_norms, clip_norm)}
+    # NaN, not 0, when every batch was non-finite: the history must not show a perfect epoch
+    avg_loss = total_loss / num_batches if num_batches else (float("nan") if nonfinite_batches else 0.0)
+    return avg_loss, avg_param_errors, step_stats
 
 
 def validate_epoch(model, val_loader, criterion, device, epoch, loss_weights, is_distributed=False, rank=0):
@@ -1141,6 +1209,11 @@ def load_checkpoint(
 
     Returns:
         Tuple of (start_epoch, train_losses, val_losses, train_param_errors, val_param_errors, best_val_loss)
+
+    Raises:
+        FileNotFoundError if checkpoint_path does not exist, and RuntimeError if the checkpoint cannot be loaded:
+        a resume never falls back to training from scratch. (Only the optimizer state may fail to load; the run
+        then continues from the checkpoint's weights and epoch with a fresh optimizer, and says so.)
     """
 
     # Helper to print only on main process
@@ -1202,7 +1275,7 @@ def load_checkpoint(
         # SMALFitter (global_rotation, trans, joint_rotations, log_beta_scales,
         # betas_trans) carry a leading dim equal to the batch size, so resuming
         # with a different batch size than the checkpoint was made with would
-        # otherwise silently fall back to training from scratch. These params are
+        # otherwise fail the resume. These params are
         # overwritten every forward pass, so skipping them loses nothing.
         current_state = model.state_dict()
         filtered_state_dict = {}
@@ -1298,8 +1371,21 @@ def load_checkpoint(
                     log("     This usually happens when the model architecture or optimizer")
                     log("     configuration has changed between checkpoint save and resume.")
 
-                # Try to load anyway
+                # Try to load anyway. load_state_dict replaces every group's settings with the checkpoint's, its
+                # name included, and the learning rate per group follows the name (_group_learning_rate): keep the
+                # current names. Checkpoints written before the model named its groups hold '' or 'group_<i>'.
+                current_names = [group.get("name") for group in current_param_groups]
                 optimizer.load_state_dict(checkpoint_optimizer_state)
+                saved_names = [group.get("name") for group in optimizer.param_groups]
+                for group, name in zip(optimizer.param_groups, current_names):
+                    group["name"] = name
+                if saved_names != current_names:
+                    log(
+                        f"  Optimizer group names: {saved_names} in the checkpoint, now {current_names}. The learning"
+                        " rates follow the current names, so a group's rate can change on this resume: in fine-tunes"
+                        " from a multi-view model, earlier trainers scaled every group not named 'transformer_head'"
+                        " by backbone_lr_mult (rates per group are printed at the first epoch)"
+                    )
                 log("\nOptimizer state loaded successfully")
                 optimizer_loaded = True
         except Exception as opt_error:
@@ -1356,11 +1442,11 @@ def load_checkpoint(
         return start_epoch, train_losses, val_losses, train_param_errors, val_param_errors, best_val_loss
 
     except SplitMismatchError:
-        raise  # never fall back to training from scratch on a split mismatch
+        raise  # with its own message
     except Exception as e:
-        log(f"Error loading checkpoint: {e}")
-        log("Starting training from scratch...")
-        return 0, [], [], [], [], float("inf")
+        # Stop: training from scratch instead would, in a chain of jobs, silently restart the run and overwrite its
+        # best_model.pth and periodic checkpoints
+        raise RuntimeError(f"Could not resume from checkpoint {checkpoint_path}: {type(e).__name__}: {e}") from e
 
 
 def save_checkpoint(
@@ -1419,10 +1505,11 @@ def save_checkpoint(
         # or None. A limits-trained checkpoint deployed against a model file
         # without (or with different) limits is otherwise undetectable.
         "joint_limits": config.dd.get("joint_limits", None),
+        "joint_limit_frames": config.dd.get("joint_limit_frames", None),
     }
     if checkpoint_config is not None:
         state["config"] = checkpoint_config
-    torch.save(state, checkpoint_path)
+    save_atomically(state, checkpoint_path)  # a save cut short leaves the previous file, never a truncated one
 
 
 def main(dataset_name=None, checkpoint_path=None, config_override=None):
@@ -2000,74 +2087,24 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
     # Use the learning rate from curriculum (base learning rate for epoch 0)
     initial_lr = TrainingConfig.get_learning_rate_for_epoch(0)
     weight_decay = training_params.get("weight_decay", 1e-4)
+    # Gradient norm that every optimizer step is clipped to (0 = no clipping): the JSON config's
+    # optimizer.gradient_clip_norm, or the legacy TrainingConfig's value without a JSON config
+    clip_norm = float(training_params["gradient_clip_norm"])
 
-    # Get trainable parameters with different learning rates for different components
+    # One optimizer group per parameter group of the model (the backbone if it is not frozen, then the head's),
+    # under the model's group names. Every group starts at the curriculum's first learning rate; the epoch loop sets
+    # each group's rate before its first step (_group_learning_rate) and prints them.
     # Access the underlying model for DDP
     base_model = model.module if is_distributed else model
-    trainable_params = base_model.get_trainable_parameters()
-
-    # For transformer decoder, use a more conservative learning rate
-    if base_model.head_type == "transformer_decoder":
-        # Use much lower learning rate for transformer decoder head (AniMer-style)
-        transformer_lr = initial_lr * 0.01  # 100x smaller learning rate to prevent gradient explosion
-        if not is_distributed or rank == 0:
-            print(f"Using conservative learning rate for transformer decoder: {transformer_lr}")
-
-        # Create separate parameter groups with different learning rates
-        backbone_params = []
-        transformer_params = []
-
-        for param_group in trainable_params:
-            # Use the 'name' field to identify parameter groups
-            group_name = param_group.get("name", "")
-            if group_name == "transformer_head":
-                # Lower learning rate for transformer head
-                transformer_params.append(
-                    {
-                        "params": param_group["params"],
-                        "lr": transformer_lr,
-                        "weight_decay": weight_decay,
-                        "name": group_name,  # Preserve name for debugging
-                    }
-                )
-            else:
-                # Normal learning rate for backbone and other components
-                backbone_params.append(
-                    {
-                        "params": param_group["params"],
-                        "lr": initial_lr,
-                        "weight_decay": weight_decay,
-                        "name": group_name,  # Preserve name for debugging
-                    }
-                )
-
-        # Combine parameter groups
-        trainable_params = backbone_params + transformer_params
-
-        if not is_distributed or rank == 0:
-            print("Optimizer parameter groups created:")
-            print(f"  Backbone/other groups: {len(backbone_params)}")
-            for i, g in enumerate(backbone_params):
-                print(f"    - {g.get('name', 'unnamed')} (lr={g['lr']})")
-            print(f"  Transformer groups: {len(transformer_params)}")
-            for i, g in enumerate(transformer_params):
-                print(f"    - {g.get('name', 'unnamed')} (lr={g['lr']})")
-            print(f"  Total groups: {len(trainable_params)}")
-    else:
-        # For MLP head, add weight decay to all parameters
-        trainable_params = [
-            {
-                "params": param_group["params"],
-                "lr": initial_lr,
-                "weight_decay": weight_decay,
-                "name": param_group.get("name", f"group_{i}"),  # Preserve name for debugging
-            }
-            for i, param_group in enumerate(trainable_params)
-        ]
-        if not is_distributed or rank == 0:
-            print(f"Optimizer parameter groups created: {len(trainable_params)}")
-            for i, g in enumerate(trainable_params):
-                print(f"  - {g.get('name', 'unnamed')} (lr={g['lr']})")
+    trainable_params = [
+        {
+            "params": param_group["params"],
+            "lr": initial_lr,
+            "weight_decay": weight_decay,
+            "name": param_group.get("name", f"group_{i}"),
+        }
+        for i, param_group in enumerate(base_model.get_trainable_parameters())
+    ]
 
     # Use AdamW optimizer (AniMer-style)
     optimizer = optim.AdamW(trainable_params, lr=initial_lr, weight_decay=weight_decay)
@@ -2079,11 +2116,12 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         print("  Type: AdamW")
         print(f"  Initial learning rate: {initial_lr}")
         print(f"  Weight decay: {weight_decay}")
+        print(f"  Gradient clip norm: {clip_norm}")
         print(f"  Number of parameter groups: {len(optimizer.param_groups)}")
         for i, group in enumerate(optimizer.param_groups):
             num_params = len(group["params"])
             total_params = sum(p.numel() for p in group["params"])
-            print(f"  Group {i}: {num_params} tensors, {total_params:,} total parameters, lr={group['lr']}")
+            print(f"  Group {i} '{group['name']}': {num_params} tensors, {total_params:,} total parameters")
 
     # Blocked cross-validation: each fold writes to its own *_fold{k} directories
     tag = fold_tag(dataset_cfg.get("split_method", "random"), dataset_cfg.get("holdout_fold"), val_ratio, test_ratio)
@@ -2126,6 +2164,13 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         else:
             print("Training from scratch")
 
+    # Under DDP the full-dataset train loader takes its workers' seeds from a generator per (seed, epoch, rank), as
+    # the per-epoch fractional loaders do (ddp_utils.train_loader_generator, #150). Its workers are persistent: they
+    # are seeded once, when the loader is first iterated, so the epoch is the one this launch starts at and a resumed
+    # run draws a fresh stream. Without DDP this is None, the default generator the loader already had.
+    train_loader.generator = train_loader_generator(seed, start_epoch, is_distributed)
+
+    skip_streak = 0  # consecutive skipped optimizer steps, carried across epochs (stops a diverged run, train_epoch)
     for epoch in range(start_epoch, num_epochs):
         # Set epoch for distributed sampler (important for proper shuffling)
         if is_distributed and hasattr(train_loader.sampler, "set_epoch"):
@@ -2136,13 +2181,12 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         current_lr = TrainingConfig.get_learning_rate_for_epoch(epoch)
 
         # Update learning rate if it has changed. In the single-view-from-multiview
-        # fine-tuning path, backbone (non-head) groups use base_lr * backbone_lr_mult
+        # fine-tuning path, the backbone group uses base_lr * backbone_lr_mult
         # (mirrors the multi-view trainer); everything else uses the scheduled LR.
         for param_group in optimizer.param_groups:
-            apply_backbone_mult = (
-                from_multiview and not freeze_backbone_flag and param_group.get("name", "") != "transformer_head"
+            target_lr = _group_learning_rate(
+                param_group.get("name"), current_lr, backbone_lr_mult, from_multiview and not freeze_backbone_flag
             )
-            target_lr = current_lr * backbone_lr_mult if apply_backbone_mult else current_lr
             if param_group["lr"] != target_lr:
                 param_group["lr"] = target_lr
                 if not is_distributed or rank == 0:
@@ -2150,6 +2194,12 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
                         f"Learning rate updated to {target_lr} "
                         f"(group '{param_group.get('name', '?')}') at epoch {epoch}"
                     )
+        # The learning rates this launch starts with, one line per group
+        if epoch == start_epoch and (not is_distributed or rank == 0):
+            print(f"Learning rates at epoch {epoch}:")
+            for param_group in optimizer.param_groups:
+                num_values = sum(p.numel() for p in param_group["params"])
+                print(f"  {param_group.get('name', '?')}: lr {param_group['lr']:g}, {num_values:,} parameters")
 
         # Photometric augmentation on for training, off for validation. The
         # single-view-from-multiview dataset shares one object across the
@@ -2178,9 +2228,20 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         )
 
         # Train
-        train_loss, train_param_err = train_epoch(
-            model, epoch_train_loader, optimizer, criterion, device, epoch, loss_weights, is_distributed, rank
+        train_loss, train_param_err, step_stats = train_epoch(
+            model,
+            epoch_train_loader,
+            optimizer,
+            criterion,
+            device,
+            epoch,
+            loss_weights,
+            is_distributed,
+            rank,
+            skip_streak=skip_streak,
+            clip_norm=clip_norm,
         )
+        skip_streak = step_stats["skip_streak"]
         train_losses.append(train_loss)
         train_param_errors.append(train_param_err)
 
@@ -2205,6 +2266,8 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
         if not is_distributed or rank == 0:
             print(f"\nEpoch {epoch}:")
             print(f"  Train Loss = {train_loss:.6f}, Val Loss = {val_loss:.6f}, LR = {current_lr:.2e}")
+            if step_stats["grad_norm_steps"]:
+                print(f"  {grad_norm_summary(step_stats)}")
             print("  Parameter Errors (Train / Val):")
 
             # Get all parameter names from both train and val
@@ -2308,6 +2371,30 @@ def main(dataset_name=None, checkpoint_path=None, config_override=None):
 
     if not is_distributed or rank == 0:
         print("Training completed!")
+
+    # Save the final model (unless in test mode) - only on main process. Same content as the periodic checkpoints,
+    # after the last epoch; the CLAIX chain launcher takes this file as "run finished". Written before the test
+    # evaluation, so a job that ends during it has still finished its training. A run resumed at its last epoch
+    # trains no epoch here, so the last losses come from the history.
+    if (not is_distributed or rank == 0) and not is_test_mode:
+        final_model_path = os.path.join(output_config["checkpoint_dir"], "final_model.pth")
+        save_checkpoint(
+            max(num_epochs, start_epoch) - 1,
+            model.module if is_distributed else model,
+            optimizer,
+            train_losses[-1] if train_losses else None,
+            val_losses[-1] if val_losses else None,
+            train_param_errors[-1] if train_param_errors else None,
+            val_param_errors[-1] if val_param_errors else None,
+            train_losses,
+            val_losses,
+            train_param_errors,
+            val_param_errors,
+            best_val_loss,
+            final_model_path,
+            checkpoint_config=checkpoint_config,
+        )
+        print(f"Final model saved: {final_model_path}")
 
     # Final evaluation on test set
     if not is_distributed or rank == 0:

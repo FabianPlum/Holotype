@@ -10,12 +10,14 @@ Once gradients are all-reduced, every rank must run the same sequence of collect
 leaves the others waiting (or pairs their all-reduces with the wrong step). ``zero_loss`` gives a batch without a
 prediction a backward pass that touches every parameter, and ``reaches_parameters`` finds a loss whose backward pass
 would touch none; ``any_rank`` makes a rank-local decision (step or skip) the same on every rank.
-``replica_divergence`` checks that the replicas stayed identical.
+``replica_divergence`` checks that the replicas stayed identical. ``train_loader_generator`` gives every rank's
+train-loader workers their own random stream.
 """
 
 from collections import deque
-from typing import Any, Callable, List, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
@@ -146,3 +148,20 @@ def check_replicas(model: torch.nn.Module, epoch: int, rank: int) -> float:
                 f"DDP replicas after epoch {epoch}: DIFFERENT (max parameter sum/norm difference {divergence:.3g}: {most})"
             )
     return divergence
+
+
+def train_loader_generator(seed: int, epoch: int, distributed: bool) -> Optional[torch.Generator]:
+    """The generator a train loader's workers take their seeds from: per (seed, epoch, rank) under DDP, else None.
+
+    Each DataLoader iterator draws a base seed from its generator (the default torch generator when it is None) and
+    seeds every worker's torch, numpy and random from it. set_random_seeds seeds the default generator alike on every
+    rank, so without this, worker w of every rank drew the same augmentation and view-subset stream (#150). The
+    sampler and the per-epoch subsets keep their own seeds, which all ranks share. Runs without DDP keep None and draw
+    what they drew before; any torchrun launch counts as DDP, even with one process. With num_workers=0 the dataset
+    draws from the main process's RNGs, which this leaves shared across ranks.
+    """
+    if not distributed:
+        return None
+    rank = dist.get_rank()
+    state = np.random.SeedSequence([seed, epoch, rank]).generate_state(1, np.uint64)[0]
+    return torch.Generator().manual_seed(int(state) & (2**63 - 1))

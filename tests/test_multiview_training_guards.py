@@ -4,10 +4,15 @@
 the gradients are all-reduced before the step, so one rank's NaN reaches every rank and all of them skip the step.
 ``_all_reduce_components`` must give every rank the union of the ranks' loss-component keys, also when a rank has none
 (e.g. all of its validation batches were non-finite), instead of pairing mismatched collectives and hanging.
+
+The step guards live in training_guards.py and the single-view trainer (train_smil_regressor.py) uses them too: the
+train_epoch tests at the end run on both trainers, and so does the test of their atomic checkpoint writes.
 """
 
+import importlib
 import os
 import socket
+import zipfile
 from datetime import timedelta
 
 import pytest
@@ -17,26 +22,29 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from smal_fitter.neuralSMIL import training_guards
+
 WORLD = 2
 TIMEOUT_S = 30  # a mismatched collective fails the test after this instead of hanging
 
 
-@pytest.fixture
-def trainer():
-    """The multi-view trainer module. Importing it sets CUDA_DEVICE_ORDER (and CUDA_VISIBLE_DEVICES if unset) and
-    patches socket.getaddrinfo for the whole process; put them back after the test (the DDP test imports it only in
-    its worker processes)."""
+@pytest.fixture(params=["train_multiview_regressor"])
+def trainer(request):
+    """A trainer module (the multi-view one unless a test asks for both). Importing it sets CUDA_DEVICE_ORDER (and
+    CUDA_VISIBLE_DEVICES if unset) and, for the multi-view trainer, patches socket.getaddrinfo for the whole process;
+    put them back after the test (the DDP test imports it only in its worker processes)."""
     env = {name: os.environ.get(name) for name in ("CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES")}
     getaddrinfo = socket.getaddrinfo
-    from smal_fitter.neuralSMIL import train_multiview_regressor
-
-    yield train_multiview_regressor
+    yield importlib.import_module(f"smal_fitter.neuralSMIL.{request.param}")
     socket.getaddrinfo = getaddrinfo
     for name, value in env.items():
         if value is None:
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+
+
+both_trainers = pytest.mark.parametrize("trainer", ["train_multiview_regressor", "train_smil_regressor"], indirect=True)
 
 
 @pytest.mark.parametrize("clip_norm", [0.0, 1.0])
@@ -61,6 +69,7 @@ def test_step_if_finite_drops_a_non_finite_gradient(trainer, clip_norm):
 
 def _worker(rank, store_uri, queue, exit_barrier):
     # Imported here, not in the pytest process (see the trainer fixture), and before the process group's timeout runs
+    from smal_fitter.neuralSMIL import train_multiview_regressor, train_smil_regressor
     from smal_fitter.neuralSMIL.train_multiview_regressor import _all_reduce_components, _step_if_finite
 
     dist.init_process_group(
@@ -100,6 +109,18 @@ def _worker(rank, store_uri, queue, exit_barrier):
         and all(torch.equal(p, b) for p, b in zip(model.parameters(), before))
     )
 
+    # 5. Both trainers' train_epoch with a NaN loss on rank 1 only: the all-reduced gradients are NaN on every rank,
+    # so both ranks skip every step and stop at the same mini-batch (a rank stopping alone would leave the other
+    # waiting in the next all-reduce). The limit is lowered in this worker process only.
+    training_guards.MAX_CONSECUTIVE_SKIPPED_STEPS = 3
+    for trainer in (train_multiview_regressor, train_smil_regressor):
+        try:
+            _epoch(trainer, bad=range(10) if rank == 1 else (), rank=rank, ddp=True)
+            stopped = False
+        except training_guards.TrainingDiverged as error:
+            stopped = "3 optimizer steps in a row" in str(error) and "mini-batch 2" in str(error)
+        res[f"{trainer.__name__.rsplit('.', 1)[-1]}_ranks_stop_together"] = stopped
+
     results = [None] * WORLD
     dist.all_gather_object(results, res)
     if rank == 0:
@@ -125,10 +146,10 @@ def test_ranks_agree_on_component_keys_and_on_skipping_a_nan_step(tmp_path):
         assert not failed, f"rank {rank}: {failed}"
 
 
-class _FakeMultiView(nn.Module):
-    """Enough of MultiViewSMILImageRegressor for train_epoch: one weight and a loss of factor * w on mini-batch i
+class _FakeRegressor(nn.Module):
+    """Enough of both regressors for their trainers' train_epoch: one weight and a loss of factor * w on mini-batch i
     (factor factors[i], default 1), so the step's gradient norm is |factor|. The loss is NaN on the mini-batches in
-    `bad`, so their gradients are NaN and _step_if_finite skips the step."""
+    `bad`, so their gradients are NaN and step_if_finite skips the step."""
 
     def __init__(self, bad=(), factors=None):
         super().__init__()
@@ -143,19 +164,31 @@ class _FakeMultiView(nn.Module):
         loss = self.w.sum() * (float("nan") if i in self.bad else self.factors.get(i, 1.0))
         return loss, {"keypoint_2d": loss.detach()}
 
+    # The single-view trainer's names for the same two steps
+    predict_from_batch = predict_from_multiview_batch
 
-def _epoch(trainer, bad=(), factors=None, n=10, skip_streak=0, rank=0):
-    model = _FakeMultiView(bad, factors)
+    def compute_batch_loss(self, predicted, targets, auxiliary_data, return_components=True, loss_weights=None):
+        return self.compute_multiview_batch_loss(predicted, targets)
+
+
+def _epoch(trainer, bad=(), factors=None, n=10, skip_streak=0, rank=0, ddp=False):
+    """One epoch of either trainer, clipped at 1.0: its step metrics (the same keys in both) and the optimizer."""
+    model = DDP(_FakeRegressor(bad, factors)) if ddp else _FakeRegressor(bad, factors)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
     loader = [(i, None) for i in range(n)]  # mini-batch i is "x_data_batch" i
-    config = {"gradient_clip_norm": 1.0, "gradient_accumulation_steps": 1, "loss_weights": {}}
-    metrics = trainer.train_epoch(model, loader, optimizer, "cpu", 0, config, rank=rank, skip_streak=skip_streak)
+    common = {"rank": rank, "skip_streak": skip_streak, "is_distributed": ddp}
+    if trainer.__name__.endswith("train_multiview_regressor"):
+        config = {"gradient_clip_norm": 1.0, "gradient_accumulation_steps": 1, "loss_weights": {}}
+        metrics = trainer.train_epoch(model, loader, optimizer, "cpu", 0, config, **common)
+    else:
+        _, _, metrics = trainer.train_epoch(model, loader, optimizer, None, "cpu", 0, {}, clip_norm=1.0, **common)
     return metrics, optimizer
 
 
+@both_trainers
 def test_a_diverged_run_stops_after_the_consecutive_skip_limit(trainer, monkeypatch):
-    assert trainer.MAX_CONSECUTIVE_SKIPPED_STEPS >= 20  # far above the isolated skips that healthy runs survive
-    monkeypatch.setattr(trainer, "MAX_CONSECUTIVE_SKIPPED_STEPS", 3)
+    assert training_guards.MAX_CONSECUTIVE_SKIPPED_STEPS >= 20  # far above the isolated skips healthy runs survive
+    monkeypatch.setattr(training_guards, "MAX_CONSECUTIVE_SKIPPED_STEPS", 3)
     # Every step skipped: every rank stops at the third mini-batch, through the per-batch error handling
     for rank in (0, 1):
         with pytest.raises(trainer.TrainingDiverged, match="3 optimizer steps in a row.*mini-batch 2"):
@@ -171,6 +204,7 @@ def test_a_diverged_run_stops_after_the_consecutive_skip_limit(trainer, monkeypa
     assert optimizer.state  # the finite steps were taken
 
 
+@both_trainers
 def test_the_epoch_reports_its_pre_clip_gradient_norms(trainer):
     # Gradient norms 0.5, 2, 3 and 1 (the default factor), then a skipped step, which has none; clipped at 1.0
     metrics, _ = _epoch(trainer, bad={4}, factors={0: 0.5, 1: 2.0, 2: -3.0}, n=5)
@@ -178,3 +212,37 @@ def test_the_epoch_reports_its_pre_clip_gradient_norms(trainer):
     assert metrics["grad_norm_mean"] == pytest.approx((0.5 + 2.0 + 3.0 + 1.0) / 4)
     assert metrics["grad_norm_max"] == pytest.approx(3.0)
     assert metrics["clipped_steps"] == 2  # 2 and 3; a norm of exactly 1.0 is not clipped
+
+
+@both_trainers
+def test_a_save_cut_short_leaves_no_truncated_checkpoint(trainer, tmp_path, monkeypatch):
+    """Both trainers write final_model.pth, best_model.pth and the periodic checkpoints through save_checkpoint."""
+    model = nn.Linear(1, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    path = str(tmp_path / "final_model.pth")  # its existence tells the CLAIX chain that the run has finished
+
+    def save(epoch):
+        if trainer.__name__.endswith("train_multiview_regressor"):
+            trainer.save_checkpoint(model, optimizer, None, epoch, {}, {}, path)
+        else:
+            trainer.save_checkpoint(epoch, model, optimizer, 0.0, 0.0, {}, {}, [], [], [], [], 0.0, path)
+
+    def cut_short(obj, f):  # e.g. a full disk: part of the file is written, then the save fails
+        with open(f, "wb") as out:
+            out.write(b"PK\x03\x04 partial")
+        raise OSError("No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "save", cut_short)
+        with pytest.raises(OSError):
+            save(epoch=3)
+    assert os.listdir(tmp_path) == []  # no file under the final name, and no partial file left behind
+    save(epoch=3)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "save", cut_short)
+        with pytest.raises(OSError):
+            save(epoch=4)
+    assert os.listdir(tmp_path) == ["final_model.pth"] and torch.load(path)["epoch"] == 3  # the previous file, whole
+    save(epoch=4)
+    assert os.listdir(tmp_path) == ["final_model.pth"] and torch.load(path)["epoch"] == 4
+    assert zipfile.ZipFile(path).namelist()[0].startswith("final_model/")  # the archive a direct torch.save wrote

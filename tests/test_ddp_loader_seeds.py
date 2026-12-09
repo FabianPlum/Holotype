@@ -1,4 +1,4 @@
-"""Under multi-view DDP every rank's loader workers draw their own augmentation stream (issue #150)."""
+"""Under DDP every rank's train-loader workers draw their own augmentation stream (issue #150), in both trainers."""
 
 import random
 
@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import smal_fitter.neuralSMIL.train_multiview_regressor as trainer
+import smal_fitter.neuralSMIL.train_smil_regressor as singleview_trainer
 from smal_fitter.sleap_data.sleap_multiview_dataset import SLEAPMultiViewDataset, multiview_collate_fn
 from tests.multiview_h5 import write_multiview_h5
 
@@ -96,3 +97,43 @@ def test_every_train_loader_gets_its_own_seed_per_rank_and_epoch(monkeypatch, da
         dataset, 0, dict(CONFIG, **PATHS[path]), False, multiview_collate_fn
     )
     assert single.generator is None  # runs without DDP draw exactly what they drew before
+
+
+def _singleview_loader(monkeypatch, dataset, rank, epoch=0, world=2, is_distributed=True):
+    """The per-epoch train loader of the single-view trainer (half of the train set), as rank `rank` builds it."""
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: world)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
+    torch.manual_seed(CONFIG["seed"])
+    return singleview_trainer.create_fractional_train_loader_sv(
+        dataset, epoch, 0.5, CONFIG["seed"], 1, 2, False, 2, is_distributed, singleview_trainer.custom_collate_fn
+    )
+
+
+def test_singleview_ranks_draw_their_own_augmentation(monkeypatch, tmp_path):
+    # As above, in single-view mode: every valid view of the identical mid-gray samples is one item
+    path = tmp_path / "multiview.h5"
+    write_multiview_h5(path, views_per_sample=[3] * 8, image_size=16, fill=128)
+    dataset = SLEAPMultiViewDataset(
+        str(path), return_single_view=True, expand_all_views=True, augment=True, augmentation_config=AUGS["noise"]
+    )
+    assert len(dataset) == 24
+
+    def augmented(loader):
+        return [x["input_image_data"] for x_batch, _ in loader for x in x_batch]
+
+    loaders = {(r, e): _singleview_loader(monkeypatch, dataset, r, e, world=3) for r in range(3) for e in range(2)}
+    seeds = [loader.generator.initial_seed() for loader in loaders.values()]
+    assert len(set(seeds)) == len(seeds)  # a different seed for every (rank, epoch)
+    assert loaders[0, 0].dataset.indices == loaders[1, 0].dataset.indices  # the epoch's subset is shared
+    assert sorted(i for r in range(3) for i in loaders[r, 0].sampler) == list(range(12))  # and split between the ranks
+    images0, images1 = augmented(loaders[0, 0]), augmented(loaders[1, 0])
+    assert len(images0) == 4
+    assert not any(np.array_equal(a, b) for a, b in zip(images0, images1, strict=True))  # no draw shared anywhere
+    again = augmented(_singleview_loader(monkeypatch, dataset, 0, world=3))
+    assert all(np.array_equal(a, b) for a, b in zip(images0, again, strict=True))  # reproducible
+    # Runs without DDP keep the default generator and draw exactly what they drew before
+    assert _singleview_loader(monkeypatch, dataset, 0, is_distributed=False).generator is None
+    # What #150 fixes: seeded from the default generator, worker w of every rank draws the same stream
+    monkeypatch.setattr(singleview_trainer, "train_loader_generator", lambda *args: None)
+    shared0, shared1 = (augmented(_singleview_loader(monkeypatch, dataset, r, world=3)) for r in (0, 1))
+    assert all(np.array_equal(a, b) for a, b in zip(shared0, shared1, strict=True))

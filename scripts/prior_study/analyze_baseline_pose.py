@@ -103,14 +103,17 @@ def load_limits(
     limits_arg: Optional[Path],
     n_joints: int,
     joint_names: List[str],
-) -> Tuple[Optional[np.ndarray], str]:
-    """Return (limits (J,3,2) or None, source_description).
+) -> Tuple[Optional[np.ndarray], str, Optional[np.ndarray]]:
+    """Return (limits (J,3,2) or None, source_description, limit frames (J,3,3) or None).
 
-    Priority: explicit --limits file > joint_limits key inside the model .pkl.
+    Priority: explicit --limits file > joint_limits key inside the model .pkl. A model .pkl may also hold
+    joint_limit_frames: the limits then bound each joint's rotation in its frame, F_j^T theta_j
+    (smal_fitter/priors/joint_limits_prior.py).
     A wide-open +/- pi table is treated as "no meaningful prior" and reported as such
     (still returned, so violation counts read as ~0 and make the point visible).
     """
     limits = None
+    frames = None
     source = "none"
 
     if limits_arg is not None and Path(limits_arg).exists():
@@ -129,6 +132,12 @@ def load_limits(
         if jl is not None:
             limits = np.asarray(jl, dtype=np.float64)
             source = f"pkl:{Path(smal_file).name}:joint_limits"
+            jf = dd.get("joint_limit_frames", None)
+            if jf is not None:
+                frames = np.asarray(jf, dtype=np.float64)
+                if frames.shape != (n_joints, 3, 3):
+                    raise ValueError(f"joint_limit_frames shape {frames.shape}, expected {(n_joints, 3, 3)}")
+                source += " (bounds in joint_limit_frames)"
 
     if limits is not None:
         if limits.shape != (n_joints, 3, 2):
@@ -139,7 +148,7 @@ def load_limits(
         if np.all(non_root >= (2 * np.pi - 1e-3)):
             source += " (WIDE-OPEN / no effective prior)"
 
-    return limits, source
+    return limits, source, frames
 
 
 # --------------------------------------------------------------------------- #
@@ -439,7 +448,7 @@ def run(npz, json_path, smal_file, limits_arg, benchmark, label, important, out_
     traj_dir.mkdir(exist_ok=True)
 
     anim = load_animation(Path(npz), Path(json_path) if json_path else None)
-    limits, limits_source = load_limits(
+    limits, limits_source, frames = load_limits(
         Path(smal_file) if smal_file else None,
         Path(limits_arg) if limits_arg else None,
         anim["n_joints"],
@@ -448,7 +457,9 @@ def run(npz, json_path, smal_file, limits_arg, benchmark, label, important, out_
 
     axis_rows = per_axis_stats(anim["poses"], anim["joint_names"])
     mag_rows = magnitude_stats(anim["poses"], anim["joint_names"])
-    viol_rows = limit_violations(anim["poses"], anim["joint_names"], limits) if limits is not None else []
+    # With limit frames the bounds apply to each joint's rotation in its frame (F_j^T theta_j)
+    lim_poses = anim["poses"] if frames is None else np.einsum("fjk,jkl->fjl", anim["poses"], frames)
+    viol_rows = limit_violations(lim_poses, anim["joint_names"], limits) if limits is not None else []
     acc = parse_benchmark_report(Path(benchmark) if benchmark else None)
 
     write_csv(axis_rows, out_dir / "per_axis_stats.csv", label)
@@ -457,7 +468,7 @@ def run(npz, json_path, smal_file, limits_arg, benchmark, label, important, out_
         write_csv(viol_rows, out_dir / "limit_violations.csv", label)
 
     plot_angle_distributions(
-        anim["poses"], anim["joint_names"], important, limits, out_dir / "joint_angle_distributions.png", label
+        lim_poses, anim["joint_names"], important, limits, out_dir / "joint_angle_distributions.png", label
     )
     plot_range_of_motion(mag_rows, out_dir / "range_of_motion.png", label)
     plot_trajectories(anim, important, traj_dir, label)
