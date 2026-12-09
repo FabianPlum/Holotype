@@ -4,7 +4,7 @@ This guide shows, step by step, how to tell Holotype how far each joint of your 
 
 Under the hood, limits travel as data: `Blender Limit Rotation constraint → .pkl['joint_limits']` (shape `(J, 3, 2)`, radians, model frame) `→ LimitPrior → hinge loss`. See [smil_importer/README.md](../3D_model_prep/smil_importer/README.md) for the export options and `smal_fitter/priors/joint_limits_prior.py` for the consumer side.
 
-> 📷 **Screenshots.** All screenshots use the same worked example: the **SMIL_OmniAnt** model, bone **`l_1_fe_r`** — the femur of the first right leg — with a Limit Rotation constraint of **X: −90°…0°, Z: locked (0°/0°), Y: free**, Owner = Local Space. A leg joint is deliberately chosen because it deforms visible mesh: when you test-rotate it, the leg *moves*, so you see exactly what your limits will fence in. Follow along with any model — only the numbers change. (Numbering skips 06/08/10; their content is covered by 07 and 09.)
+> 📷 **Screenshots.** All screenshots use the same worked example: the **SMIL_OmniAnt** model, bone **`l_1_fe_r`** — the tibia of the first right leg — with a Limit Rotation constraint of **X: −90°…0°, Z: locked (0°/0°), Y: free**, Owner = Local Space. A bone carries the name of the joint at its base: `l_1_fe_r` begins at the joint between femur and tibia (the knee), so the bone is the tibia and these limits are the knee's. A leg joint is deliberately chosen because it deforms visible mesh: when you test-rotate it, the leg *moves*, so you see exactly what your limits will fence in. Follow along with any model — only the numbers change. (Numbering skips 06/08/10; their content is covered by 07 and 09.)
 
 ---
 
@@ -63,7 +63,7 @@ For the joint you want to limit:
 5. Repeat for `R Y Y` and `R Z Z` until you know what each axis does for this bone.
 
 ![SCREENSHOT 05 — Test-rotating around a local axis](design/images/05_test_rotate_local_axis.png)
-> 📷 **SCREENSHOT 05**: Bone `l_1_fe_r` mid-rotation with `R` `X` `X` — the header at the top of the viewport reads **"Rotation: 158.17 along local X"**: that live readout, with its sign, is exactly the information you need to choose Min and Max. Notice the whole leg mesh follows the femur as it swings — this is why limits on this joint matter, and what they will fence in. (158° is just an exaggerated test swing; press `Esc` so it isn't kept.) The dashed line from the bone marks the rotation, the pink line the axis.
+> 📷 **SCREENSHOT 05**: Bone `l_1_fe_r` mid-rotation with `R` `X` `X` — the header at the top of the viewport reads **"Rotation: 158.17 along local X"**: that live readout, with its sign, is exactly the information you need to choose Min and Max. Notice that the lower leg (tibia and tarsus) follows the bone as it swings about the knee, while the femur stays in place — this is why limits on this joint matter, and what they will fence in. (158° is just an exaggerated test swing; press `Esc` so it isn't kept.) The dashed line from the bone marks the rotation, the pink line the axis.
 
 Tip: the angle readout in the viewport corner shows the current angle *with its sign* while you rotate — this tells you directly whether "knee bends forward" is positive or negative on that axis.
 
@@ -180,7 +180,7 @@ The add-on does not read or write this key yet (bones are imported pointing alon
 
 ## Appendix: screenshot index
 
-All screenshots (in `docs/design/images/`) follow one worked example: model **SMIL_OmniAnt**, bone **`l_1_fe_r`** (femur, first right leg), Limit Rotation with **X: −90°…0°**, **Z: locked (0°/0°)**, **Y: free**, **Owner = Local Space**.
+All screenshots (in `docs/design/images/`) follow one worked example: model **SMIL_OmniAnt**, bone **`l_1_fe_r`** (tibia, first right leg; it turns about the knee), Limit Rotation with **X: −90°…0°**, **Z: locked (0°/0°)**, **Y: free**, **Owner = Local Space**.
 
 | # | Filename | Shows |
 |---|----------|-------|
