@@ -16,7 +16,19 @@ sets defaults for the thread counts (`cli_environment`). Nothing in this package
 
 import os
 
-VERSION = "regpipe-1.1"
+VERSION = "regpipe-2.2-rc2"  # the release candidate: regpipe-1.1 + the options below, ALL OFF by default (run1 of
+#                              the AntScan set carried regpipe-2.2-cand, before the joint-method and FCOXA options;
+#                              run2 regpipe-2.2-rc1, before start_trunk_clip and COXA_BASE_OVERHANG)
+BASE_VERSION = "regpipe-1.1"  # the reported pipeline this version is built on. With no option on, every step and every
+#                               output is regpipe-1.1's, bit for bit, version strings included: the step signatures and
+#                               the outputs carry BASE_VERSION. With an option on, the outputs carry
+#                               recipes.version_label(...) = VERSION + "+" + the recipe name or the option keys, and an
+#                               option that changes a step enters that step's signature through its own value.
+# Options (one place lists them and the two recipes, `--recipe antscan-best|artist-best`: recipes.py):
+#   status levers of regpipe-2.1-exp (levers.py: A1, A5, C1, C1a, E1, E2, G, UM, UT), the status options of rs.status
+#   OPTION_K (REC_ROOT_SOCKETS, REC_TIP_ON_CENTRELINE, COINCIDENT_COXA_BASES, COXA_BASE_OVERHANG), the recovery
+#   options (--recover-opts, --mandible-mirror) and the registration options tube_root_pose, the REACH keys,
+#   limb_base_marker and start_trunk_clip (--geom-opts).
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 DATA = os.path.join(HERE, "data")
@@ -68,6 +80,18 @@ def set_model(path=None):
         partconf.MODEL = path
         GM.set_default_model(path)
     return path
+
+
+def set_limb_base_marker(rule=None):
+    """the limb-base marker rule of the registration option limb_base_marker (geomreg.model.LIMB_BASE_RULES; None /
+    False = the skin-weight rings) for every part that measures a registration (status, morphometrics, recovery).
+    Returns the rule or None."""
+    from fitter_3d.geomreg.model import check_limb_base_marker
+
+    from .parts import partconf
+
+    partconf.LIMB_BASE_MARKER = check_limb_base_marker(rule)
+    return partconf.LIMB_BASE_MARKER
 
 
 def missing_dependencies():

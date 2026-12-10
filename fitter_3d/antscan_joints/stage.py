@@ -12,7 +12,11 @@ Both are intrinsic to the shape, so a fixed list of states does not depend on ho
 Keys: 's0'..'s3' (phase 0); suffix 'b' = (1/2, 1/2, 1/2), 'f1' = (1/2, 1/2, 0), 'f2' = (1/2, 0, 1/2), 'f3' = (0, 1/2, 1/2),
 'q' = (1/4, 1/4, 1/4); or explicit 's2@0.25,0.5,0'.
 
-  python stage.py trunk|paths_A|paths_B|paths_C NAME --grid KEY --mesh M --work W
+  python stage.py trunk|paths_A|paths_B|paths_C NAME --grid KEY --mesh M --work W [trunk options]
+Trunk options (off by default = the shipped method; recorded in trunk.json `options` when used):
+  --trunk-b1-deep-rel T     b_a_1 at the most anterior deep waist constriction (rw <= T x mesosoma radius) when the
+                            frozen choice lies in front of it and is >= --trunk-b1-deep-ratio (default 1.5) x wider
+                            (method/trunk/trunk.py place_trunk_joints; BUILD-TRUNK recommends T = 0.47)
 Writes W/<stage>/<NAME>/... and W/<stage>/<NAME>/stage_done.json ({status, seconds, error, grid}); exit code 0 when
 the stage succeeded, 3 otherwise. Nothing here reads annotations or specimen names other than as file keys.
 """
@@ -107,8 +111,9 @@ def shifted_voxelize(parity_counts, phase, centre_lo):
     return voxelize
 
 
-def run_stage(stage, name, grid, mesh, work):
-    """Run one stage; returns the stage_done record (also written to W/<stage>/<name>/stage_done.json)."""
+def run_stage(stage, name, grid, mesh, work, trunk_opts=None):
+    """Run one stage; returns the stage_done record (also written to W/<stage>/<name>/stage_done.json).
+    trunk_opts: {CFG key: value} set in trunk.CFG before the trunk stage (None / {} = the shipped method)."""
     state, phase = parse_grid(grid)
     od = os.path.join(work, stage)
     os.makedirs(os.path.join(od, name), exist_ok=True)
@@ -128,6 +133,9 @@ def run_stage(stage, name, grid, mesh, work):
         if stage == "trunk":
             import trunk
 
+            if trunk_opts:
+                trunk.CFG.update(trunk_opts)
+                rec["trunk_options"] = dict(trunk_opts)
             trunk.pca_frame = forced_pca(trunk.pca_frame, state)
             if shift:
                 trunk.voxelize = shifted_voxelize(trunk._parity_counts, phase, centre_lo=True)
@@ -165,6 +173,20 @@ def run_stage(stage, name, grid, mesh, work):
     return rec
 
 
+def trunk_options(b1_deep_rel=None, b1_deep_ratio=None):
+    """{trunk.CFG key: value} of the given trunk options ({} = none: the shipped method)."""
+    if b1_deep_rel is None:
+        if b1_deep_ratio is not None:
+            raise ValueError("--trunk-b1-deep-ratio needs --trunk-b1-deep-rel")
+        return {}
+    if not 0.0 < b1_deep_rel < 1.0:
+        raise ValueError(f"--trunk-b1-deep-rel must lie in (0, 1), not {b1_deep_rel}")
+    out = {"b1_deep_rel": float(b1_deep_rel)}
+    if b1_deep_ratio is not None:
+        out["b1_deep_ratio"] = float(b1_deep_ratio)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=list(STAGES))
@@ -172,9 +194,12 @@ def main():
     ap.add_argument("--grid", default="s0")
     ap.add_argument("--mesh", required=True)
     ap.add_argument("--work", required=True)
+    ap.add_argument("--trunk-b1-deep-rel", type=float, default=None, help="trunk option (see above); off by default")
+    ap.add_argument("--trunk-b1-deep-ratio", type=float, default=None, help="guard of --trunk-b1-deep-rel (1.5)")
     a = ap.parse_args()
     setup_env()
-    rec = run_stage(a.stage, a.name, a.grid, a.mesh, a.work)
+    topts = trunk_options(a.trunk_b1_deep_rel, a.trunk_b1_deep_ratio)
+    rec = run_stage(a.stage, a.name, a.grid, a.mesh, a.work, topts)
     print(json.dumps({k: rec[k] for k in ("stage", "name", "status", "error", "seconds")}), flush=True)
     sys.exit(0 if rec["status"] == "ok" else 3)
 

@@ -121,6 +121,11 @@ intrinsic to the shape.
 | assemble | per limb, the best-supported of the three centrelines; ALONG places the joints along it (gradient-boosting classifiers and segment-length priors); anatomical frame |
 | folds | folded knees, farthest leg tip, antennal elbow |
 
+Options of the joint method (off by default; `--recipe antscan-best` of the registration pipeline's recipes switches
+the reviewed set on): fix A of the `b_a_1` choice in the trunk step, the midplane projection of the neck and `b_a_1`
+before the ensemble, neck pooling, and BASE-ROUTE for the front coxa bases in the folds step
+(`fitter_3d/antscan_joints/README.md`).
+
 The ensemble then combines the four states:
 
 - states whose head end disagrees with the majority are dropped;
@@ -136,6 +141,7 @@ Outputs in `JOINT_DIR`:
 | `proposals/<name>/<name>_joints.json` | joint product: 55 joints plus `head_front` and `gaster_tip` in the scan frame (micrometres, or null), a confidence per joint, the frame, the body length and the ensemble block |
 | `limbs/<name>/limbs.json`, `limbs.npz` | limb product: named limb centrelines (legs `L1..R3`, antennae, mandibles), tip first |
 | `states/<k>/...` | per-state products; step 5 reads `final/proposals` and `paths_{A,B,C}` from here by itself |
+| `states_midplane/<k>/final/proposals/` | only with `--trunk-midplane`: copies of the per-state products, projected where a joint moved (the inputs are never written); step 5 reads them instead of `states/<k>/final/proposals` |
 | `summary.tsv`, `jobs.jsonl` | failed steps per specimen (the joint product does not carry them); one record per job |
 
 Each step runs in its own process with two BLAS threads, `--jobs` at a time. Every job has a time limit (`--timeout`,

@@ -18,11 +18,19 @@ from .model import LIMB_CHAINS
 LIMB_IDS = {k: i for i, k in enumerate(LIMB_CHAINS)}
 
 
-def usable_joints(L, BL, tol_r=2.5, tol_bl=0.006):
-    """joints of a limb that can anchor the warp: usable target, close to the polyline, arcs increasing distally."""
+def usable_joints(L, BL, tol_r=2.5, tol_bl=0.006, tip_tol_bl=None):
+    """joints of a limb that can anchor the warp: usable target, close to the polyline, arcs increasing distally.
+    tip_tol_bl (option tube_tip_tol_bl; None = off): the chain's distal TIP joint is also usable when it lies within
+    tip_tol_bl x BL of the polyline AND its foot point lies within tip_tol_bl x BL (arc) of the polyline's free end. The
+    centreline radius goes to 0 at the free end, so the radius-relative tolerance falls to its floor tol_bl there, and
+    a leg tip joint on a claw or arolium (0.6-2 % BL beside the centreline's end on the production scans) is
+    rejected: the tarsus then gets no warp (rigid continuation, template girth). The foot-point condition keeps a tip
+    that projects onto the middle of the tarsus (a wrong tip) out."""
     arcs, dist = L["arcs"], L["dist"]
     r_at = np.interp(np.nan_to_num(arcs), L["s"], L["r"])
     ok = np.isfinite(arcs) & (dist <= np.maximum(tol_r * r_at, tol_bl * BL))
+    if tip_tol_bl is not None and len(arcs) and np.isfinite(arcs[-1]) and not ok[-1]:
+        ok[-1] = bool(dist[-1] <= tip_tol_bl * BL and (L["s"][-1] - arcs[-1]) <= tip_tol_bl * BL)
     last = -np.inf
     for a in range(len(arcs)):
         if ok[a]:
@@ -33,10 +41,16 @@ def usable_joints(L, BL, tol_r=2.5, tol_bl=0.006):
     return ok
 
 
-def claims(spec, alpha=1.9, cos_min=0.25, rmin_bl=0.0015, margin_bl=0.001):
+def leg_tip_tol(limb, tip_tol_bl):
+    """the tip tolerance of option tube_tip_tol_bl for one limb: leg chains (L*, R*) only, else None (off)"""
+    return tip_tol_bl if (tip_tol_bl is not None and limb[0] in "LR") else None
+
+
+def claims(spec, alpha=1.9, cos_min=0.25, rmin_bl=0.0015, margin_bl=0.001, tip_tol_bl=None):
     """Per scan vertex: limb id (-1 none), bone index (-1 = segment unknown), relative radial distance. A vertex is
     claimed by the limb whose centreline it is closest to in units of the local centreline radius, when it lies within
-    alpha radii, its normal points away from the centreline, and the centreline point is outside the trunk."""
+    alpha radii, its normal points away from the centreline, and the centreline point is outside the trunk.
+    tip_tol_bl: option tube_tip_tol_bl (usable_joints), the same as the tube warp's."""
     n = len(spec.Vs)
     lab_limb = np.full(n, -1, np.int64)
     lab_bone = np.full(n, -1, np.int64)
@@ -63,7 +77,7 @@ def claims(spec, alpha=1.9, cos_min=0.25, rmin_bl=0.0015, margin_bl=0.001):
         ids, kk, rho = ids[okc], kk[okc], rho[okc]
         best[ids] = rho
         lab_limb[ids] = LIMB_IDS[limb]
-        ok = usable_joints(L, BL)
+        ok = usable_joints(L, BL, tip_tol_bl=leg_tip_tol(limb, tip_tol_bl))
         arcs, js = L["arcs"], L["joints"]
         bone = np.full(len(ids), -1, np.int64)
         sa = s[kk]
@@ -107,7 +121,48 @@ def _rot_between_batch(U, W):
     return np.eye(3)[None] + K + (K @ K) / np.maximum(1.0 + c, 1e-6)[:, None, None]
 
 
-def tube_warp(spec, V, per_bone=4, radial=True, sig_lo=0.4, sig_hi=8.0, V_limb=None, warp_coxa=True):
+def chain_pose(tpl, V, js, maps):
+    """V with the vertices that carry skinning weight on the chain bones js re-posed by those bones' maps only
+    (weights renormalised over js): the limb as its own bones place it, without the pull of the trunk part it is
+    attached to. maps = (A (nJ, 3, 3), b (nJ, 3)) that posed V from tpl.V0 (V = linear blend of these maps)."""
+    A, b = maps
+    Wc = tpl.W[:, js]
+    sw = Wc.sum(1)
+    m = sw > 0
+    out = np.array(V, float, copy=True)
+    Wn = Wc[m] / sw[m, None]
+    X = np.einsum("jab,vb->vja", A[js], tpl.V0[m]) + b[js][None]
+    out[m] = (Wn[:, :, None] * X).sum(1)
+    return out
+
+
+def _stray_islands(tpl, js):
+    """(nV,) bool: vertices with skin weight on the bones js that are not connected, through mesh edges between
+    vertices with such weight, to a vertex dominated by one of js (stray weight on another part)"""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    sup = tpl.W[:, js].sum(1) > 0
+    E = np.asarray(tpl.E)
+    m = sup[E[:, 0]] & sup[E[:, 1]]
+    A = coo_matrix((np.ones(int(m.sum())), (E[m, 0], E[m, 1])), shape=(tpl.nV, tpl.nV))
+    _, lab = connected_components(A, directed=False)
+    good = np.unique(lab[np.isin(tpl.dom, js)])
+    return sup & ~np.isin(lab, good)
+
+
+def tube_warp(
+    spec,
+    V,
+    per_bone=4,
+    radial=True,
+    sig_lo=0.4,
+    sig_hi=8.0,
+    V_limb=None,
+    warp_coxa=True,
+    root_pose_maps=None,
+    tip_tol_bl=None,
+):
     """Closed-form limb warp (a generalised cylinder map). Returns V_warped, ring targets [(w (nV,), target (3,), limb,
     scan radius)], info.
     Per limb with a limb-product polyline and at least one segment with two usable joints: the posed template limb has a medial
@@ -122,7 +177,16 @@ def tube_warp(spec, V, per_bone=4, radial=True, sig_lo=0.4, sig_hi=8.0, V_limb=N
     the vertex's summed skinning weight on the limb's bones.
     V_limb: optional second posed vertex set that supplies the LIMB geometry (stations, offsets); used to take the limb
     cross-sections from the mean template (betas = 0) instead of the fitted shape coefficients, which flatten thin
-    limbs."""
+    limbs.
+    root_pose_maps (option tube_root_pose; None = the frozen behaviour): the bone maps (A, b) that posed V from the rest
+    template. When given, a limb whose ROOT segment is warped takes its limb geometry (stations, offsets) from
+    chain_pose: the root ring and the root joint's marker ring carry skinning weight of the trunk part (scape base:
+    0.14 head), and in the linear blend the trunk part's map (anchored at the neck, not at the socket) drags them
+    sideways, so the root station sits off the limb axis and the root ring gets a large perpendicular offset that the
+    radial scale multiplies: the warp then puts the root ring beside the limb, on the trunk part's surface, although
+    the start had it on the limb, and the later stages do not always bring it back. In the chain pose the root
+    station is the product's root joint itself. The result is still blended into V with the chain weight.
+    tip_tol_bl: option tube_tip_tol_bl (see usable_joints; legs only; None = off)."""
     tpl = spec.tpl
     BL = spec.BL
     out = V.copy()
@@ -135,7 +199,7 @@ def tube_warp(spec, V, per_bone=4, radial=True, sig_lo=0.4, sig_hi=8.0, V_limb=N
     st_all = tpl.limb_stations(per_bone)
     for limb, L in spec.limbs.limbs.items():
         js = L["joints"]
-        ok = usable_joints(L, BL)
+        ok = usable_joints(L, BL, tip_tol_bl=leg_tip_tol(limb, tip_tol_bl))
         segs = [a for a in range(len(js) - 1) if ok[a] and ok[a + 1] and spec.support[js[a]]]
         # option: the coxa is a blob that sits against the trunk; its centreline turns into the trunk
         # core, and bending the coxa along it flips faces. warp_coxa=False leaves leg segment 0 alone.
@@ -181,6 +245,9 @@ def tube_warp(spec, V, per_bone=4, radial=True, sig_lo=0.4, sig_hi=8.0, V_limb=N
             # gaster), so its radius must not be compared with the template's ring radii (that shrank two globular
             # development gasters to 0.4-0.6), and the template's ring centroids must not be put on it.
             V = Vblend
+        V_keep = V
+        if root_pose_maps is not None and 0 in segs and not is_g:  # option tube_root_pose
+            V = chain_pose(tpl, V, js, root_pose_maps)
         S = st_all[limb]["stations"]
         nS = len(S)
         Wst = np.stack([s_["w"] for s_ in S])
@@ -234,6 +301,11 @@ def tube_warp(spec, V, per_bone=4, radial=True, sig_lo=0.4, sig_hi=8.0, V_limb=N
         # ---- vertices
         chain_w = tpl.W[:, js[1:] if skip0 else js].sum(1)
         vid = np.where(chain_w > 0.02)[0]
+        if root_pose_maps is not None and 0 in segs and not is_g:
+            # REVIEW-SCAPE correction candidate 2: vertices with chain weight that are not mesh-connected (through
+            # vertices with chain weight) to the limb's own vertices are stray skin weight on the trunk part (template:
+            # an_1_l weight up to 0.033 on ventral head vertices 8-9 % of the length away): not warped, they keep V_B
+            vid = vid[~_stray_islands(tpl, js)[vid]]
         pos = {j: a for a, j in enumerate(js)}
         seg_v = np.array([min(pos[tpl.dom[i]], len(js) - 2) if tpl.dom[i] in pos else 0 for i in vid])
         newv = V[vid].copy()
@@ -279,6 +351,8 @@ def tube_warp(spec, V, per_bone=4, radial=True, sig_lo=0.4, sig_hi=8.0, V_limb=N
                 targets.append((S[k]["w"], X[k], limb, float(rs[k])))
         if is_g and V_limb is not None:
             V = V_limb
+        else:
+            V = V_keep
         # segment diagnostics from the centreline alone: a sharp bend or a constriction INSIDE a segment (not at its
         # ends) means an articulation lies inside it, i.e. a joint was put down the neighbouring segment
         seg_diag = {}
@@ -302,6 +376,11 @@ def tube_warp(spec, V, per_bone=4, radial=True, sig_lo=0.4, sig_hi=8.0, V_limb=N
         info[limb] = dict(
             warped=True,
             segments=[tpl.names[js[a]] for a in segs],
+            **(
+                {"tip_by_tip_tol": bool(ok[-1] and not usable_joints(L, BL)[-1])}
+                if leg_tip_tol(limb, tip_tol_bl)
+                else {}
+            ),
             n_stations=int(has.sum()),
             seg_diag=seg_diag,
             sigma=[float(x) for x in sig[hid]],

@@ -28,7 +28,7 @@ workflow: `docs/antscan_workflow.md` (step 4). How the method was chosen, with i
 | `method/paths_B` | PATHS-B: curve-skeleton graph of the solid, tubes paired through junctions |
 | `method/paths_C` | PATHS-C: tube decomposition with contact cuts (`contact_model.json`) |
 | `method/thin` | THIN: mesh-native extension of thin leg / antenna tips, discovery of limbs no approach found |
-| `method/assemble` | combination of the three approaches per limb, ALONG joint placement, anatomical frame |
+| `method/assemble` | combination of the three approaches per limb, ALONG joint placement, anatomical frame; `base_route.py`: the BASE-ROUTE option (below) |
 | `method/along` | ALONG: joints along a limb centreline (classifier `along_model.pkl` + segment-length priors) |
 | `method/folds` | FOLDS: folded knees, farthest leg tip, distal extension, antennal elbow |
 | `method/ensemble` | the four states combined: state vote per limb, joint medoid over agreeing states, spread confidence |
@@ -36,6 +36,46 @@ workflow: `docs/antscan_workflow.md` (step 4). How the method was chosen, with i
 Per specimen and state: trunk -> paths_A, paths_B, paths_C -> thin -> assemble -> folds; then the ensemble over the
 states. The method modules use flat imports from their own folder (each stage or step runs in its own process with
 that folder on `sys.path`); they are not meant to be imported as a package.
+
+## Option: BASE-ROUTE (coxa bases; off by default)
+
+`python -m fitter_3d.antscan_joints.run ... --base-route [--base-route-opts '{"front": "gross"}']` re-places the coxa
+bases `co` in the folds step of every state (`steps.py folds --base-route`, `method/assemble/base_route.py`): from the
+placed trochanter joint `tr`, the min-cost medial route (PATHS' cost 1 / D^2) on TRUNK's grid to the mesosoma's trunk
+path; the base is the last neck (valley of the surface distance) before the route enters the trunk tube. A neck is
+rejected without a valley or when the route starts in a neighbouring limb; when two legs' necks coincide, the one with
+the longer route keeps its base with the confidence capped at 0.15 (an exclusion; only a leg the options would move is
+excluded, every accepted neck counts as the other leg). Front legs take the neck only where
+ALONG's base is grossly off (more than 2 % BL from the neck, or a quarter of its segment to `tr` inside the opened
+trunk core): the template's front coxa is eccentric to its base marker, and a front base at the true junction centre
+puts the registered front coxa about 2 % BL lateral (`front: "always"` takes the neck on every leg, `"never"` on none
+of the front legs; `mid_hind: "never"` leaves the mid and hind legs untouched). A moved base takes its state's `tr` confidence; the ensemble keeps a confidence above the one
+ALONG's placements would have given only when the picked placement is a moved one and at least 3 states agree on `tr`
+within 1 % BL; an unmoved (ALONG) pick gets exactly that confidence. Antennal sockets are not
+changed. Without `--base-route` every product is the shipped one (bit for bit); a folds product made with another
+setting is rebuilt on resume.
+
+## Options: TRUNK (trunk joints; off by default)
+
+- `--trunk-b1-deep-rel 0.47 --trunk-b1-deep-ratio 1.5` (trunk stage, `method/trunk/trunk.py`): `b_a_1` at the most
+  anterior deep waist constriction (radius <= 0.47 x mesosoma radius) when the frozen choice lies in front of it and is
+  at least 1.5 x wider (a mesosomal groove). It acts in every TRUNK pass, the coarse ones included, so it can change a
+  product through the coarse body length and frame although the final pass alone would not fire.
+- `--trunk-midplane split` (ensemble step, `method/trunk/midplane.py`): the neck and `b_a_1` of each kept state onto
+  the mirror plane of that state's mesosoma core, when the states' planes agree within 0.35 % BL and the states lie on
+  both sides of the plane (a sub-voxel tie between the two walls of a symmetric contact). `mesosoma` mode (without the
+  two-sided condition) misfires on real asymmetry and is not recommended. The input state products are never
+  written: the ensemble uses the projected products in memory, and `OUT_DIR/states_midplane/<k>/final/proposals/<name>/`
+  holds a copy of every state product (projected where a joint moved, else byte for byte) for the registration
+  (`--joint-states`, found by default); a copy target outside `OUT_DIR` or inside an input state folder is refused.
+- `--trunk-pool-neck` (ensemble step): a neck split two against two by one TRUNK rule along one narrow tube is pooled
+  at the median arc (`joint_detail.<j>.ens.pooled`; the registration's intake skips pooled joints in its check).
+
+The markers record the options (trunk `stage_done.json` `trunk_options`, the ensemble product's `ensemble_options`,
+the folds product's `base_route`): on resume a step made with other options runs again with everything after it.
+Without the options every product is the shipped one (bit for bit). The registration's recipes
+(`fitter_3d/antscan_registration/recipes.py`) hold fix A, `split`, neck pooling and BASE-ROUTE
+`{"front": "gross", "mid_hind": "never"}` (`--recipe antscan-best|artist-best`).
 
 ## Terms used in the code
 

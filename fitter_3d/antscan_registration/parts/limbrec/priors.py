@@ -194,6 +194,30 @@ class Population:
         var = Sig[t, t] - w @ st
         return float(mean), float(max(np.sqrt(max(var, 0.0)), SD_MIN))
 
+    def predict_diff(self, obs, t1, t2, without=None):
+        """conditional mean and sd of log(L_t1 / L_t2) given the specimen's other segments (both targets left out of
+        obs) -> (mean, sd) or None. Used by the recovery's split test (limbrec.recover, option split_len)."""
+        m = self.model(without)
+        if m is None or t1 not in KEYS or t2 not in KEYS:
+            return None
+        mu, W, psi = m
+        t = [KEYS.index(t1), KEYS.index(t2)]
+        o = [KEYS.index(k) for k in obs if k in KEYS and k not in (t1, t2) and np.isfinite(obs[k])]
+        Sig = W @ W.T + np.diag(psi)
+        a = np.array([1.0, -1.0])
+        if not o:
+            mean = float(a @ mu[t])
+            var = float(a @ Sig[np.ix_(t, t)] @ a)
+        else:
+            x = np.array([obs[KEYS[i]] for i in o])
+            So = Sig[np.ix_(o, o)]
+            Sto = Sig[np.ix_(t, o)]
+            w = np.linalg.solve(So, Sto.T)
+            mt = mu[t] + w.T @ (x - mu[o])
+            C = Sig[np.ix_(t, t)] - Sto @ w
+            mean, var = float(a @ mt), float(a @ C @ a)
+        return mean, float(max(np.sqrt(max(var, 0.0)), SD_MIN))
+
     def partner_tol(self, key):
         v = self.asym.get(key) or []
         if len(v) < 8:

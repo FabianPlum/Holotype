@@ -8,6 +8,8 @@ products, limb products and the per-state products that fitter_3d/antscan_regist
               prepared outer envelope (scan frame, micrometres; custom_processing/antscan_mesh_prep.py)
   OUT_DIR     output folder:
                 proposals/<name>/<name>_joints.json        joint product (registration: --joints OUT_DIR/proposals)
+                states_midplane/<k>/final/proposals/<name>/  only with --trunk-midplane: per-state copies (projected
+                                                           where a joint moved; registration: --joint-states)
                 limbs/<name>/limbs.json, limbs.npz          limb product   (registration: --limbs OUT_DIR/limbs)
                 states/<k>/{trunk,paths_A,paths_B,paths_C}/<name>/   stage products of state k (k = s0..s3)
                 states/<k>/thin/..., states/<k>/final/{proposals,limbs}/<name>/   per-state products
@@ -16,6 +18,18 @@ products, limb products and the per-state products that fitter_3d/antscan_regist
               The registration finds the per-state products (--joint-states) and the path stages (--stages) next to
               these folders by itself.
 options
+  --trunk-b1-deep-rel T, --trunk-b1-deep-ratio Q   trunk option (stage.py; off by default): b_a_1 at the most
+                        anterior deep waist constriction (BUILD-TRUNK recommends T = 0.47, Q = 1.5)
+  --trunk-midplane split|mesosoma, --trunk-pool-neck   ensemble options (steps.py; off by default): neck and b_a_1
+                        onto the mesosoma's mirror plane before the ensemble (split recommended); pooling of a neck
+                        split along one tube. The input state products are never written: with --trunk-midplane the
+                        registration reads the per-state copies in OUT_DIR/states_midplane (--joint-states).
+                        The markers record the options (trunk stage_done.json `trunk_options`, the ensemble product's
+                        `ensemble_options`): a trunk stage or an ensemble made with other options runs again, with
+                        everything that depends on it.
+  --recipe NAME         the joint-method part of a recipe of the registration pipeline (antscan-best, artist-best;
+                        fitter_3d/antscan_registration/recipes.py, the one list of the recipes). An option given
+                        explicitly wins.
   --jobs N              concurrent jobs (each one process with 2 BLAS threads; default 2)
   --mem-cap-gb G        memory cap per job (resident memory of the job's process tree): a job above it is killed and
                         recorded as a failed step, like a timeout. Default: 32, or 80 % of the machine's memory divided
@@ -29,6 +43,15 @@ options
   --allow-without-embree  run although trimesh has no embree ray caster (results then differ from the production run)
   --retry-failed        run the steps that failed in an earlier run again (default: keep them as failed)
   --break-lock          take over OUT_DIR although a lock file of another run is there
+  --base-route          OFF by default. BASE-ROUTE (method/assemble/base_route.py): in the folds step of every state,
+                        the coxa bases are re-placed at the neck of the medial route from the trochanter joint to the
+                        mesosoma's trunk path (front legs only where ALONG's base is grossly off); the ensemble then
+                        caps a moved base's confidence at ALONG's unless it is the picked placement and at least 3
+                        states agree on the trochanter.
+  --base-route-opts J   BASE-ROUTE options as JSON: {"front": "gross" (default) | "always" | "never",
+                        "mid_hind": "neck" (default) | "never"}
+                        A folds step whose product was made with another --base-route setting runs again (and the
+                        specimen's ensemble with it).
 
 Resume: every step leaves a marker; a rerun skips finished steps. A step that has to run again (no marker: never
 run or interrupted) first removes its old outputs, and every step that depends on it, including the specimen's
@@ -128,17 +151,49 @@ def remove(p):
         shutil.rmtree(p)
 
 
-def stale_plan(work, names, states, retry_failed=False):
+def base_route_setting(work, k, name):
+    """the BASE-ROUTE options the folds step's product of `name` in state k was made with (None = without)"""
+    try:
+        P = json.load(open(os.path.join(sdir(work, k), "final", "proposals", name, f"{name}_joints.json")))
+    except (OSError, ValueError):
+        return None
+    return (P.get("base_route") or {}).get("options")
+
+
+def trunk_setting(work, k, name):
+    """the trunk options the trunk stage of `name` in state k was run with (its stage_done.json; {} = without)"""
+    try:
+        return json.load(open(os.path.join(sdir(work, k), "trunk", name, "stage_done.json"))).get("trunk_options") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def ensemble_setting(work, name):
+    """the ensemble options the ensemble product of `name` was made with ({} = without)"""
+    try:
+        return json.load(open(ens_file(work, name))).get("ensemble_options") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def stale_plan(work, names, states, retry_failed=False, base_route=None, trunk=None, ens=None):
     """(fin, ens_fin): the steps and ensembles that are finished AND up to date. A step without a marker (never run,
     or interrupted) makes every step depending on it (DEPS, transitively) and the specimen's ensemble run again. A
     step that failed (its marker says so: error, time limit, memory cap) counts as finished, since what depends on
-    it was made without it; retry_failed runs it again, and its dependents with it."""
+    it was made without it; retry_failed runs it again, and its dependents with it. A folds step whose product was
+    made with another BASE-ROUTE setting than `base_route` (None = off), a trunk stage made with other trunk options
+    than `trunk` ({} / None = none) and an ensemble made with other ensemble options than `ens` count as missing."""
+    trunk, ens = trunk or {}, ens or {}
     fin = set()
     for n in names:
         for k in states:
             todo = set()
             for s in STEPS:  # STEPS is in dependency order
                 st = step_state(work, k, s, n)
+                if s == "folds" and st == "ok" and base_route_setting(work, k, n) != base_route:
+                    st = "missing"
+                if s == "trunk" and st == "ok" and trunk_setting(work, k, n) != trunk:
+                    st = "missing"
                 if st == "missing" or (st == "failed" and retry_failed) or any(dd in todo for dd in DEPS[s]):
                     todo.add(s)
             fin |= {(n, k, s) for s in STEPS if s not in todo}
@@ -149,22 +204,29 @@ def stale_plan(work, names, states, retry_failed=False):
         except (OSError, ValueError):
             st = None
         made = st == "ok" or (st is not None and not retry_failed)
-        if made and all((n, k, s) in fin for k in states for s in STEPS):
+        if made and ensemble_setting(work, n) == ens and all((n, k, s) in fin for k in states for s in STEPS):
             ens_fin.add(("ens", n))
     return fin, ens_fin
 
 
-def cmd_of(work, k, step, name, mesh):
+def cmd_of(work, k, step, name, mesh, opt=None):
+    base_route = (opt or {}).get("base_route")  # BASE-ROUTE options (None = off)
     d = sdir(work, k)
     marker = os.path.join(d, "steps", f"{name}_{step}.json")
     if step in STAGES:
-        return [PY, os.path.join(HERE, "stage.py"), step, name, "--grid", k, "--mesh", mesh, "--work", d]
+        c = [PY, os.path.join(HERE, "stage.py"), step, name, "--grid", k, "--mesh", mesh, "--work", d]
+        if step == "trunk":
+            c += option_args(opt, ("trunk_b1_deep_rel", "trunk_b1_deep_ratio"))
+        return c
     if step == "thin":
         return [PY, os.path.join(HERE, "steps.py"), "thin", name, "--sd", d, "--mesh", mesh, "--marker", marker]
     if step == "assemble":
         script = os.path.join(HERE, "method", "assemble", "assemble.py")
         return [PY, script, name, "--mesh", mesh, "--work", os.path.join(d, "thin")]
     if step == "folds":
+        extra = []
+        if base_route is not None:
+            extra = ["--base-route", "--base-route-opts", json.dumps(base_route, sort_keys=True)]
         return [
             PY,
             os.path.join(HERE, "steps.py"),
@@ -182,8 +244,20 @@ def cmd_of(work, k, step, name, mesh):
             marker,
             "--grid",
             FOLDS_GRID,
-        ]
+        ] + extra
     raise ValueError(step)
+
+
+def option_args(opt, keys):
+    """command-line flags of the method options in opt that are set (an option left at None / False adds nothing, so
+    the commands of a run without options are the shipped ones)"""
+    out = []
+    for key in keys:
+        v = (opt or {}).get(key)
+        if v is None or v is False or v == "off":
+            continue
+        out += ["--" + key.replace("_", "-")] + ([] if v is True else [str(v)])
+    return out
 
 
 def record_failure(work, k, step, name, why, dt):
@@ -313,7 +387,7 @@ def run_job(work, k, step, name, mesh, opt):
     tmo = opt["timeout"] if step in STAGES else POST_TIMEOUT
     t0 = time.time()
     with open(log, "w") as fh:
-        rc, cpu, rss, peak = run_measured(cmd_of(work, k, step, name, mesh), fh, tmo, opt["cap"], opt["env"])
+        rc, cpu, rss, peak = run_measured(cmd_of(work, k, step, name, mesh, opt), fh, tmo, opt["cap"], opt["env"])
     dt = time.time() - t0
     if isinstance(rc, str):
         record_failure(work, k, step, name, rc, dt)
@@ -352,7 +426,7 @@ def run_ensemble(work, name, states, opt):
         "final",
         "--out",
         work,
-    ]
+    ] + option_args(opt, ("trunk_midplane", "trunk_pool_neck"))
     t0 = time.time()
     with open(os.path.join(work, "logs", f"ensemble_{name}.log"), "w") as fh:
         rc, cpu, rss, peak = run_measured(c, fh, POST_TIMEOUT, opt["cap"], opt["env"])
@@ -375,7 +449,15 @@ def batch(names, meshes, work, states, opt, verbose=True):
     """every step of every state of every specimen, then its ensemble; at most opt['jobs'] jobs at a time, specimen by
     specimen (products appear early). Returns the job records of this run."""
     jobs = [(n, k, s) for n in names for k in states for s in STEPS]
-    fin, ens_fin = stale_plan(work, names, states, opt.get("retry_failed", False))
+    fin, ens_fin = stale_plan(
+        work,
+        names,
+        states,
+        opt.get("retry_failed", False),
+        opt.get("base_route"),
+        opt.get("trunk_setting"),
+        opt.get("ens_setting"),
+    )
     ens_jobs = [("ens", n) for n in names]
     running, results = set(), []
     lock = threading.Condition()
@@ -562,6 +644,23 @@ def check_environment(allow_without_embree):
     return dict(sklearn_model=sorted(want), sklearn=have, embree=has_embree())
 
 
+def check_base_route(opts_json):
+    """--base-route-opts (JSON or None) -> the complete BASE-ROUTE options dict; UsageError when invalid"""
+    import importlib.util
+
+    f = os.path.join(HERE, "method", "assemble", "base_route.py")
+    spec = importlib.util.spec_from_file_location("antscan_joints_base_route", f)
+    mod = importlib.util.module_from_spec(spec)
+    dwb, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+        return mod.check_options(json.loads(opts_json) if opts_json else {})
+    except ValueError as e:  # json.JSONDecodeError is a ValueError
+        raise UsageError(f"--base-route-opts: {e}") from None
+    finally:
+        sys.dont_write_bytecode = dwb
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--names", required=True)
@@ -575,7 +674,56 @@ def parse_args(argv):
     ap.add_argument("--allow-without-embree", action="store_true")
     ap.add_argument("--retry-failed", action="store_true")
     ap.add_argument("--break-lock", action="store_true")
+    ap.add_argument("--trunk-b1-deep-rel", type=float, default=None)
+    ap.add_argument("--trunk-b1-deep-ratio", type=float, default=None)
+    ap.add_argument("--trunk-midplane", default="off", choices=["off", "split", "mesosoma"])
+    ap.add_argument("--trunk-pool-neck", action="store_true")
+    ap.add_argument("--base-route", action="store_true")
+    ap.add_argument("--base-route-opts", default=None)
+    ap.add_argument("--recipe", default=None)
     return ap.parse_args(argv)
+
+
+JOINT_RECIPE_KEYS = (
+    "trunk_b1_deep_rel",
+    "trunk_b1_deep_ratio",
+    "trunk_midplane",
+    "trunk_pool_neck",
+    "base_route",
+    "base_route_opts",
+)
+JOINT_DEFAULTS = dict(
+    trunk_b1_deep_rel=None,
+    trunk_b1_deep_ratio=None,
+    trunk_midplane="off",
+    trunk_pool_neck=False,
+    base_route=False,
+    base_route_opts=None,
+)
+
+
+def apply_recipe(a):
+    """--recipe NAME: the joint-method part of the recipe (fitter_3d.antscan_registration.recipes.RECIPES[NAME]
+    ['joints'], the one place that lists the recipes). An option given explicitly (not at its default) wins. Returns
+    the dict of options the recipe set ({} for a recipe without joint-method options, e.g. both recipes of
+    regpipe-2.2-cand until the TRUNK / BASE review)."""
+    if not a.recipe:
+        return {}
+    from fitter_3d.antscan_registration import recipes as RC
+
+    try:
+        J = dict(RC.recipe(a.recipe).get("joints") or {})
+    except RC.RecipeError as e:
+        raise UsageError(str(e)) from None
+    bad = sorted(set(J) - set(JOINT_RECIPE_KEYS))
+    if bad:
+        raise UsageError(f"--recipe {a.recipe}: unknown joint-method option(s) {bad}")
+    done = {}
+    for k, v in J.items():
+        if getattr(a, k) == JOINT_DEFAULTS[k]:
+            setattr(a, k, json.dumps(v, sort_keys=True) if k == "base_route_opts" and isinstance(v, dict) else v)
+            done[k] = v
+    return done
 
 
 def main(argv=None):
@@ -600,6 +748,22 @@ def main(argv=None):
         names = read_names(a.names)
         if not names:
             raise UsageError(f"--names: no names in {a.names}")
+        from_recipe = apply_recipe(a)
+        if a.recipe:
+            print(f"[antscan_joints] recipe {a.recipe}: joint-method options {from_recipe or 'none'}", flush=True)
+        base_route = None
+        if a.base_route:
+            base_route = check_base_route(a.base_route_opts)
+        elif a.base_route_opts:
+            raise UsageError("--base-route-opts needs --base-route")
+        from .stage import trunk_options
+        from .steps import ensemble_options
+
+        try:
+            trunk_set = trunk_options(a.trunk_b1_deep_rel, a.trunk_b1_deep_ratio)
+        except ValueError as e:
+            raise UsageError(str(e)) from None
+        ens_set = ensemble_options(a.trunk_midplane, a.trunk_pool_neck)
         versions = check_environment(a.allow_without_embree)
         out = os.path.abspath(a.out)
         os.makedirs(out, exist_ok=True)
@@ -628,6 +792,13 @@ def main(argv=None):
         opt = dict(
             jobs=a.jobs, timeout=a.timeout, cap=int(a.mem_cap_gb * GIB), env=job_env(cache), retry_failed=a.retry_failed
         )
+        methopt = {
+            k: getattr(a, k) for k in ("trunk_b1_deep_rel", "trunk_b1_deep_ratio", "trunk_midplane", "trunk_pool_neck")
+        }
+        opt.update(methopt)
+        opt.update(trunk_setting=trunk_set, ens_setting=ens_set)
+        if base_route is not None:
+            opt["base_route"] = base_route
         print(
             f"[antscan_joints] {VERSION}: {len(todo)} specimens x {len(states)} states, {a.jobs} jobs, memory cap "
             f"{a.mem_cap_gb:g} GiB per job -> {out}",
@@ -650,6 +821,12 @@ def main(argv=None):
             environment=versions,
             results=results,
         )
+        if option_args(methopt, list(methopt)):
+            rep["method_options"] = methopt
+        if base_route is not None:
+            rep["base_route"] = base_route
+        if a.recipe:
+            rep["recipe"] = a.recipe
         json.dump(rep, open(os.path.join(out, f"batch_{time.strftime('%Y%m%d_%H%M%S')}.json"), "w"), indent=1)
         n_ok = sum(1 for r in rows if r["status"] == "ok")
         nf = sum(1 for r in results if not r["ok"])

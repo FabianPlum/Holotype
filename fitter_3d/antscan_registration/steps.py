@@ -15,7 +15,7 @@ import numpy as np
 from fitter_3d.antscan_common import json_default as _js
 
 from . import intake as IN
-from . import setup
+from . import set_limb_base_marker, setup
 
 _W = {}
 
@@ -155,9 +155,11 @@ def pool_map(fn, jobs, n, init=None, initargs=(), fail=None, inline=False):
     return out
 
 
-def worker_init(model, cache=None):
-    """initialiser of every worker process: the parts and their model file"""
+def worker_init(model, cache=None, limb_base_marker=None):
+    """initialiser of every worker process: the parts, their model file and the limb-base marker rule (registration
+    option limb_base_marker; None = the skin-weight rings)"""
     _W["model"] = setup(model, cache)
+    set_limb_base_marker(limb_base_marker)
 
 
 def explain(err):
@@ -210,13 +212,13 @@ def intake_one(job):
 
 
 # -------------------------------------------------------------------------------------------------------------- GEOM
-def geom_init(device, model, cache=None):
+def geom_init(device, model, cache=None, limb_base_marker=None):
     """pool initialiser: device 'cpu' (bit-reproducible: one thread inside a specimen) or 'cuda' / 'cuda:N'. The
     device is handed to the registration as it is; the environment of the calling process is not touched. A worker
     process of a CPU run hides the GPUs from itself (nothing of a CPU run may touch them)."""
     import multiprocessing
 
-    worker_init(model, cache)
+    worker_init(model, cache, limb_base_marker)
     dev = str(device)
     _W["device"] = dev if dev.startswith("cuda") else "cpu"
     if _W["device"] == "cpu" and multiprocessing.parent_process() is not None:
@@ -286,12 +288,16 @@ def geom_one(job):
 
 
 # ----------------------------------------------------------------------------------------------------------- RECOVER
-def recover_init(model, priors, kinds, use_pool=True, cache=None):
-    worker_init(model, cache)
+def recover_init(model, priors, kinds, use_pool=True, cache=None, opts=None, limb_base_marker=None):
+    """opts: options of limbrec.recover (run.py --recover-opts; keys of recover.DEFAULTS, None = none);
+    limb_base_marker: the registration option of that name (the recovery reads the first registration's markers)"""
+    worker_init(model, cache, limb_base_marker)
     from fitter_3d.antscan_registration.parts.limbrec.priors import Population
 
     _W["pop"] = Population.load(priors) if priors and os.path.isfile(priors) else None
     _W["cfg"] = dict(kinds=tuple(kinds), use_pool=use_pool)
+    for k, v in (opts or {}).items():
+        _W["cfg"][k] = tuple(v) if isinstance(v, list) else v
 
 
 def recover_one(job):
@@ -340,7 +346,12 @@ def recover_one(job):
                 t = template("medial")
                 z = np.load(f"{reg_dir}/{name}.npz", allow_pickle=True)
                 mk, idx = t.marker_regressor() @ np.asarray(z["V_final"], float), t.idx
-            dout, mlog = MA.check(dout, limb_dir(job["limbs"], name), mk, idx)
+            mm = job.get("mandible_mirror")  # option of mandible.check (None = off)
+            if mm is None:
+                dout, mlog = MA.check(dout, limb_dir(job["limbs"], name), mk, idx)
+            else:
+                Vr = None if not has_reg else np.asarray(z["V_final"], float)
+                dout, mlog = MA.check(dout, limb_dir(job["limbs"], name), mk, idx, mirror=mm, V_reg=Vr)
             log["mandibles"] = mlog
             row["n_mandible"] = sum(1 for v in mlog.values() if v.get("recovered"))
         row["changed"] = bool(row["n_recovered"] + row["n_mandible"])

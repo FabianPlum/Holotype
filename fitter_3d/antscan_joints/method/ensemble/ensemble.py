@@ -25,6 +25,11 @@ Steps:
                 leave-one-specimen-out on dev, declared).
   5 fallback    limbs with no path in the ensemble: round-3 joints (S6 rule, copied) unless on another named centreline.
   6 frame       S6 anatomical_frame() on the trunk state's trunk and the ensemble joints; frame check, L/R check.
+BASE-ROUTE (an option of the folds step, off by default): a coxa base that the option moved in an agreeing state
+keeps a confidence above the one ALONG's own placements would have given only when the picked placement is a moved one
+and at least 3 kept states place the trochanter within 1 % BL of their medoid (assemble/base_route.py ensemble_cap);
+an unmoved (ALONG) pick gets exactly that confidence.
+Without the option nothing changes.
 With one state the output equals that state's S6 product (positions, confidences, statuses).
 Nothing reads truth, oracle limbs, development-set geometry, specimen names or per-specimen constants.
 
@@ -86,15 +91,140 @@ def head_x(trunk):
     return np.asarray(fr["rotation_scan_to_canonical"], float)[0]
 
 
+def usable_states(S, order):
+    """the states with a trunk, a joint product and a limb product (loaded by load_state)"""
+    return [k for k in order if S[k]["trunk"] is not None and S[k]["prod"] is not None and S[k]["limbs"] is not None]
+
+
+def head_keep(S, ok):
+    """step 1: the states whose final anatomical X points the same way as the larger group (tie: the larger sum of
+    TRUNK head-end confidences). Returns (kept keys in state order, {True: [...], False: [...]})."""
+    xr = head_x(S[ok[0]]["trunk"])
+    grp = {True: [], False: []}
+    for k in ok:
+        grp[bool(head_x(S[k]["trunk"]) @ xr >= 0)].append(k)
+    hc = {
+        g: sum(float((S[k]["trunk"].get("confidence") or {}).get("head_end") or 0.0) for k in v) for g, v in grp.items()
+    }
+    keep = grp[True] if (len(grp[True]), hc[True]) >= (len(grp[False]), hc[False]) else grp[False]
+    return [k for k in ok if k in keep], grp
+
+
+def kept_states(name, states, sub=""):
+    """the keys ensemble() keeps for `name` (steps 0-1: usable states, head-end vote); [] when none is usable"""
+    S = {k: load_state(d, name, sub) for k, d in states}
+    ok = usable_states(S, [k for k, _ in states])
+    return head_keep(S, ok)[0] if ok else []
+
+
+# ---- option (off by default): pool a neck placed two against two along one narrow tube (ensemble(pool=POOL_NECK))
+POOL_NECK = {"keys": ["b_t", "b_h"], "spread_min": 1.5, "tol": 0.3, "perp_max": 1.0}
+POOL_RULES = {"b_t": "neck", "b_h": "neck"}  # trunk.json joint_rules key of a pooled joint
+
+
+def _proj_arc(X, s, p):
+    seg = np.diff(X, axis=0)
+    L2 = (seg**2).sum(1)
+    t = np.clip(((p - X[:-1]) * seg).sum(1) / np.maximum(L2, 1e-12), 0, 1)
+    Q = X[:-1] + t[:, None] * seg
+    d = np.linalg.norm(Q - p, axis=1)
+    i = int(np.argmin(d))
+    return float(s[i] + t[i] * (s[i + 1] - s[i])), float(d[i])
+
+
+def pool_tube(pts, X, s, r, BL, cfg):
+    """pts: placements (scan um) of one trunk joint by the kept states; X, s, r: the trunk state's path, arc and surface
+    distance. When the placements lie on the path (perpendicular offset <= perp_max % BL) and the lightly smoothed radius
+    (TRUNK's rw window, 1.2 % BL) between the extreme placements stays within (1 + tol) x its minimum there (one narrow
+    tube with two nearly equally narrow points that the states pick differently), the joint is the path point at the
+    median arc of the placements. Returns (point, info) or (None, info). (DIAG-TRUNK-AXIAL E2.)"""
+    from scipy.ndimage import uniform_filter1d
+
+    pr = [_proj_arc(X, s, np.asarray(p, float)) for p in pts]
+    arcs = np.array([a for a, _ in pr])
+    perp = np.array([d for _, d in pr]) * 100.0 / BL
+    info = {"arcs_pctBL": [round(100 * a / BL, 2) for a in arcs], "perp_pctBL": [round(float(x), 2) for x in perp]}
+    if perp.max() > cfg["perp_max"]:
+        info["why"] = "off_path"
+        return None, info
+    ds = float(np.median(np.diff(s)))
+    k = max(3, int(round(0.012 * BL / max(ds, 1e-9))) | 1)
+    rw = uniform_filter1d(np.asarray(r, float), size=k, mode="nearest")
+    i0, i1 = int(np.searchsorted(s, arcs.min())), int(np.searchsorted(s, arcs.max()))
+    band = rw[max(i0, 0) : min(i1 + 1, len(rw))]
+    if len(band) == 0 or band.min() <= 0:
+        info["why"] = "no_band"
+        return None, info
+    info["band_ratio"] = round(float(band.max() / band.min()), 3)
+    if band.max() > (1.0 + cfg["tol"]) * band.min():
+        info["why"] = "not_one_tube"
+        return None, info
+    a = float(np.median(arcs))
+    return np.array([np.interp(a, s, X[:, c]) for c in range(3)]), info
+
+
+def pool_trunk(name, S, kT, tmed, tsp, BLm, cfg):
+    """Pool the trunk joints in cfg['keys'] whose kept placements split (spread and majority spread > spread_min % BL)
+    and were all made by ONE TRUNK rule (trunk.json joint_rules), along the trunk state's path (pool_tube). Updates
+    tmed / tsp in place; returns {joint: info}."""
+    zt = None
+    out = {}
+    for j in cfg["keys"]:
+        if j not in tmed or tsp[j] <= cfg["spread_min"]:
+            continue
+        km, p, ks = tmed[j]
+        pts = [np.asarray(S[k]["prod"]["joints_scan"][j], float) for k in ks]
+        dk = np.sort([np.linalg.norm(x - p) for x in pts]) * 100.0 / BLm
+        if len(pts) < 2 or float(dk[len(pts) // 2]) <= cfg["spread_min"]:
+            continue  # a strict majority agrees (an outlier): the medoid stands
+        pinfo = {
+            "spread_before_pct": round(tsp[j], 3),
+            "majority_spread_before_pct": round(float(dk[len(pts) // 2]), 3),
+        }
+        rules = sorted({str((S[k]["trunk"].get("joint_rules") or {}).get(POOL_RULES.get(j, j))) for k in ks})
+        pinfo["rules"] = rules
+        if len(rules) != 1:
+            pinfo["why"] = "placements of different rules"
+            out[j] = pinfo
+            continue
+        if zt is None:
+            zt = np.load(os.path.join(S[kT]["dir"], "trunk", name, "trunk.npz"))
+        q, ti = pool_tube(pts, zt["T_X"], zt["T_s"], zt["T_r"], BLm, cfg)
+        pinfo.update(ti)
+        if q is not None:
+            tmed[j] = (km, q, ks)
+            tsp[j] = float(max(np.linalg.norm(x - q) for x in pts)) * 100.0 / BLm
+            pinfo["spread_after_pct"] = round(tsp[j], 3)
+            pinfo["pooled"] = True
+        out[j] = pinfo
+    return out
+
+
 def ensemble(
-    name, states, mesh_path=None, s3_dir=None, sub="", fallback=True, limb_base=None, spread_scale=None, pick="support"
+    name,
+    states,
+    mesh_path=None,
+    s3_dir=None,
+    sub="",
+    fallback=True,
+    limb_base=None,
+    spread_scale=None,
+    pick="support",
+    pool=None,
+    prods=None,
 ):
-    """states: list of (key, state_dir) in the fixed order. Returns (joint product, limb json, limb arrays)."""
+    """states: list of (key, state_dir) in the fixed order. Returns (joint product, limb json, limb arrays).
+    pool: None (the shipped method) or a pooling config (POOL_NECK) for pool_trunk.
+    prods: None (the shipped method) or {key: joint product} used instead of that state's file (status ok only; the
+    trunk midplane pass's projected products, steps.py; the files are never changed)."""
     t0 = time.time()
     limb_base = LIMB_BASE if limb_base is None else limb_base
     S = {k: load_state(d, name, sub) for k, d in states}
+    for k, P in (prods or {}).items():
+        if k in S and S[k]["prod"] is not None and P.get("status") == "ok":
+            S[k]["prod"] = P
     order = [k for k, _ in states]
-    ok = [k for k in order if S[k]["trunk"] is not None and S[k]["prod"] is not None and S[k]["limbs"] is not None]
+    ok = usable_states(S, order)
     info = {"states": order, "states_ok": list(ok), "sub": sub}
     flags = []
     if not ok:
@@ -111,15 +241,7 @@ def ensemble(
     if len(ok) < len(order):
         flags.append(f"ensemble_states_failed({','.join(k for k in order if k not in ok)})")
     # ---- 1 head end
-    xr = head_x(S[ok[0]]["trunk"])
-    grp = {True: [], False: []}
-    for k in ok:
-        grp[bool(head_x(S[k]["trunk"]) @ xr >= 0)].append(k)
-    hc = {
-        g: sum(float((S[k]["trunk"].get("confidence") or {}).get("head_end") or 0.0) for k in v) for g, v in grp.items()
-    }
-    keep = grp[True] if (len(grp[True]), hc[True]) >= (len(grp[False]), hc[False]) else grp[False]
-    keep = [k for k in ok if k in keep]
+    keep, grp = head_keep(S, ok)
     if len(keep) < len(ok):
         flags.append(
             f"ensemble_head_end_disagrees(kept {','.join(keep)}; dropped {','.join(k for k in ok if k not in keep)})"
@@ -143,6 +265,11 @@ def ensemble(
     kT = min(keep, key=lambda k: (round(tdev.get(k, 0.0), 6), keep.index(k)))
     trunk, PT = S[kT]["trunk"], S[kT]["prod"]
     BL = float(PT["body_length_um"])
+    pooled = {}
+    if pool:
+        pooled = pool_trunk(name, S, kT, tmed, tsp, BLm, pool)
+        if pooled:  # only joints the rule looked at (a split); nothing recorded otherwise
+            info["trunk_pooled"] = pooled
     info.update(
         {"trunk_state": kT, "trunk_spread_pct": {j: round(v, 3) for j, v in tsp.items()}, "BL_um_by_state": BLs}
     )
@@ -171,6 +298,8 @@ def ensemble(
                 "conf_states_median": round(float(np.median(cs)), 3),
             }
         }
+        if (pooled.get(j) or {}).get("pooled"):
+            jdet[j]["ens"]["pooled"] = True  # not one state's position (the registration intake's states_match)
     for j in ("b_t", "b_a_1", "b_a_2", "b_a_3", "b_a_4", "b_a_5", "b_h"):
         if joints.get(j) is None:
             reason[j] = (PT.get("null_reasons") or {}).get(j, "not found by TRUNK in the kept states")
@@ -296,6 +425,23 @@ def ensemble(
                 "limb_state_frac": round(frac, 3),
                 "placed_share": round(share, 3),
             }
+            if j == "co" and any(
+                (((S[k]["prod"].get("joint_detail") or {}).get(nm) or {}).get("base_route") or {}).get("applied")
+                for k in clus
+            ):
+                # BASE-ROUTE moved this coxa base in some state (option of the folds step; never without it)
+                import base_route as BR
+
+                picked_moved = bool(((pl[m][4] or {}).get("base_route") or {}).get("applied"))
+                bc = BR.ensemble_cap(
+                    nm, ch, clus, S, keep, BL, lfac, lambda x: g_spread(x, spread_scale), medoid, picked_moved
+                )
+                det["ens"]["base_route"] = {**bc, "conf_uncapped": round(c, 3)}
+                if not bc["picked_moved"] or (not bc["allowed"] and c > bc["cap"]):
+                    # a moved pick is capped from above; an unmoved (ALONG) pick gets ALONG's own confidence, which
+                    # another state's neck must neither raise nor lower (REVIEW-TB M1)
+                    c = bc["cap"]
+                    conf[nm] = round(c, 3)
             jdet[nm] = det
         parts[ch] = {
             "status": L["status"],

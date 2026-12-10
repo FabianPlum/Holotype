@@ -159,7 +159,7 @@ def _section_area(X, F, a, u):
     return float(0.5 * abs(np.cross(L - c, np.roll(L, -1, 0) - c) @ u).sum())
 
 
-def measure(V, part_code, obs, uc1, waist_segments=None, specimen_class="partial", xsec=True):
+def measure(V, part_code, obs, uc1, waist_segments=None, specimen_class="partial", xsec=True, um_flag="tree"):
     """V (10235,3) posed, scan frame, um; part_code (55,) rs.status codes; obs (10235,) bool observed vertices;
     uc1 = parts.uc1_unpose.unpose(V, valid) result (V_rest_um, fallback, s). Returns (row, flags, detail)."""
     st = _static()
@@ -333,7 +333,9 @@ def measure(V, part_code, obs, uc1, waist_segments=None, specimen_class="partial
     put("lr_len_absdiff_median", float(np.median(lr_vals)) if lr_vals else np.nan, 0)
     row["lr_len_pairs"], flag["lr_len_pairs"] = float(len(lr_vals)), 0
     tr_ok = pflag(trunk_parts)
-    put("um_per_model_unit", uc1["s"], 0 if tr_ok < 2 else 2)
+    # lever UM (--um-flag): "tree" = regpipe-1.1 (a trunk part in review gives 0); "doc" = the definition of the flags
+    # (1 when a trunk part is in review, codes 3 / 7)
+    put("um_per_model_unit", uc1["s"], tr_ok if um_flag == "doc" else (0 if tr_ok < 2 else 2))
     if specimen_class == "do_not_use":
         flag = {k: 3 for k in flag}
     return row, flag, detail

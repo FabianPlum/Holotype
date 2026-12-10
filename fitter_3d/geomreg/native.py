@@ -45,6 +45,15 @@ SMIRROR = np.diag([1.0, -1.0, 1.0])  # the template's symmetry plane is y = 0 (r
 
 OPTS = dict(
     scale_clip=(0.25, 4.0),
+    # option (None = scale_clip for every bone): the clip of the TRUNK-AXIS chain bones (b_a_*: waist, gaster). The
+    # clip is a validity limit: a bone whose length ratio lies outside it counts as placed by garbage joints and is
+    # not joint-supported. For a limb segment 0.25 .. 4 is far outside what ants show; for the waist it is not: the
+    # template has a short one-node petiole, and on the AntScan set the first waist bone's ratio has median 1.7,
+    # p95 3.0 and reaches 4.0-4.7 with confident joints (two-segmented waists with a long peduncle), the second
+    # waist bone's 0.19-0.25 on one-segmented waists. At a limit the waist flips from registered to rigid and
+    # unregistered with any change of the root scale (surface option start_trunk_clip passes this; see there). A
+    # bone outside these limits is refused and set at the ordinary limit, exactly as without the option
+    scale_clip_trunk=None,
     head_clip=(0.4, 2.5),
     irls_sigma=0.03,
     irls_min_points=5,
@@ -248,6 +257,7 @@ def closed_form_start(tpl, P, w, kind="medial", R_prior=None, BL=None, head_fron
     w = np.asarray(w, float)
     ok = (w > 0) & np.isfinite(P).all(1)
     wing = np.array([n.startswith("w_") for n in tpl.names])
+    trunk_axis = np.array([n.startswith("b_a_") for n in tpl.names])  # waist and gaster bones (option scale_clip_trunk)
     ok &= ~wing
     tips = tips or {}
     tip_rows = tpl.tip_rows()
@@ -320,7 +330,12 @@ def closed_form_start(tpl, P, w, kind="medial", R_prior=None, BL=None, head_fron
                 lu0, lu = np.linalg.norm(u0), np.linalg.norm(u)
                 if lu0 > 1e-12 and lu > 1e-12:
                     lam = lu / (s * lu0)
-                    st.clipped[j] = not (o["scale_clip"][0] <= lam <= o["scale_clip"][1])
+                    clip = (
+                        o["scale_clip_trunk"]
+                        if (o["scale_clip_trunk"] is not None and trunk_axis[j])
+                        else o["scale_clip"]
+                    )
+                    st.clipped[j] = not (clip[0] <= lam <= clip[1])
                     Rm = geom.rot_between(Gp @ u0, u) @ Gp
                     # (not for a one-joint part aimed at a tip: on the development scans the limit-aware spin put one
                     # mandible on its neighbour that the smallest rotation from the head's frame had right)
@@ -335,7 +350,8 @@ def closed_form_start(tpl, P, w, kind="medial", R_prior=None, BL=None, head_fron
                             )
                         Rm, st.psi[j] = twist_by_limits(Gp, Rm, u, tpl.limits[j], look)
                     st.G[j] = Rm
-                    st.sig[j] = float(np.clip(lam, *o["scale_clip"]))
+                    # a refused bone is set at the ordinary limit, with or without wider trunk limits
+                    st.sig[j] = float(np.clip(lam, *o["scale_clip"])) if st.clipped[j] else float(lam)
                     st.how[j] = how
                     st.support[j] = how in ("chain", "tip") and not st.clipped[j]
                     if st.support[j]:
