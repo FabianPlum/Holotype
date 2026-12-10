@@ -29,6 +29,7 @@ from .model_build import (
     export_smpl_model,
     load_npz_file,
     load_pkl_file,
+    remember_slider_range,
 )
 from .pca import apply_entangled_pca_and_create_shapekeys, apply_pca_and_create_shapekeys
 from .state import clear_morph_pca_globals
@@ -1061,20 +1062,14 @@ class SMPL_OT_ClearMorphPCA(bpy.types.Operator):
 def _resolve_shape_key_for_beta(obj, beta_index):
     """Return the shape key block that corresponds to beta_index, or None.
 
-    Prefers 'Shape_<i>' (direct shapedir mapping as written by create_shapekeys_from_pkl_shapedirs),
-    falls back to 'PC_<i+1>' (1-indexed PCA mapping from create_shapekeys), then to positional
-    order skipping the Basis key.
+    Beta i is column i of 'shapedirs'. The import creates that column as key_blocks[i + 1]
+    and the export writes the columns in key_blocks order, so the position decides and never
+    the name: names restored from a .pkl can be 'Shape_<j>' or 'PC_<j>' at another position.
     """
     if not obj.data.shape_keys:
         return None
     keys = obj.data.shape_keys.key_blocks
-    for candidate in (f"Shape_{beta_index}", f"PC_{beta_index + 1}"):
-        if candidate in keys:
-            return keys[candidate]
-    non_basis = [k for k in keys if k.name != "Basis"]
-    if beta_index < len(non_basis):
-        return non_basis[beta_index]
-    return None
+    return keys[beta_index + 1] if beta_index + 1 < len(keys) else None
 
 
 def _apply_betas_to_shape_keys(obj, betas, frame=None):
@@ -1083,7 +1078,17 @@ def _apply_betas_to_shape_keys(obj, betas, frame=None):
         key = _resolve_shape_key_for_beta(obj, i)
         if key is None:
             break
-        key.value = float(value)
+        value = float(value)
+        if not key.slider_min <= value <= key.slider_max:
+            # Blender clamps a value to the key's slider range. Widen the slider so the
+            # weight loads as it is (Blender limits the range itself to -10..10), and keep
+            # the range it had: the export writes that one.
+            remember_slider_range(obj, key)
+            if value < key.slider_min:
+                key.slider_min = value
+            else:
+                key.slider_max = value
+        key.value = value
         if frame is not None:
             key.keyframe_insert(data_path="value", frame=frame)
 
