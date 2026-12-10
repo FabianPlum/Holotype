@@ -361,6 +361,83 @@ def create_shapekeys(data, obj):
     return cov, mean_betas
 
 
+# PCA-derived betas can fall well outside Blender's default 0..1 slider range, so a
+# pkl without stored ranges gets this wide one (Blender's own limits are -10..10).
+PKL_SHAPE_KEY_SLIDER_MIN = -10.0
+PKL_SHAPE_KEY_SLIDER_MAX = 10.0
+
+
+def stored_shape_key_names_and_ranges(data, num_shapekeys):
+    """
+    Names and slider ranges for the shapekeys of a pkl, one per column of 'shapedirs'.
+
+    Uses 'shape_names' and 'shape_slider_ranges' (written by export_smpl_model) when they
+    are present and match the number of shapekeys; otherwise Shape_<i> and the wide
+    default range.
+
+    Returns:
+    - tuple: (names, ranges) with names a list of str and ranges a list of (min, max)
+    """
+    names = [f"Shape_{i}" for i in range(num_shapekeys)]
+    ranges = [(PKL_SHAPE_KEY_SLIDER_MIN, PKL_SHAPE_KEY_SLIDER_MAX)] * num_shapekeys
+
+    stored_names = data.get("shape_names")
+    if stored_names is not None:
+        try:
+            stored_names = [n.decode("utf-8") if isinstance(n, bytes) else str(n) for n in stored_names]
+        except (TypeError, UnicodeDecodeError):
+            stored_names = []
+        # Blender keeps at most 63 bytes of a name and makes names unique, so only names
+        # that come back unchanged are safe to use.
+        fits = all(0 < len(n.encode("utf-8")) <= 63 for n in stored_names)
+        if len(stored_names) == num_shapekeys and len(set(stored_names)) == num_shapekeys and fits:
+            names = stored_names
+        else:
+            print(f"Ignoring 'shape_names': expected {num_shapekeys} unique names of 1 to 63 bytes.")
+
+    stored_ranges = data.get("shape_slider_ranges")
+    if stored_ranges is not None:
+        try:
+            stored_ranges = np.asarray(stored_ranges, dtype=float)
+        except (TypeError, ValueError):
+            stored_ranges = np.empty((0, 2))
+        if stored_ranges.shape == (num_shapekeys, 2) and np.all(stored_ranges[:, 0] < stored_ranges[:, 1]):
+            ranges = [(float(lo), float(hi)) for lo, hi in stored_ranges]
+        else:
+            print(f"Ignoring 'shape_slider_ranges': expected shape ({num_shapekeys}, 2) with min < max.")
+
+    return names, ranges
+
+
+# Custom property on the Key datablock: the slider ranges that keys had before
+# "Import Inference Animation" widened them, by key name.
+ORIGINAL_SLIDER_RANGES_PROP = "smil_original_slider_ranges"
+
+
+def original_slider_ranges(obj):
+    """Slider ranges that shapekeys of obj had before they were widened, as {key name: [min, max]}."""
+    stored = obj.data.shape_keys.get(ORIGINAL_SLIDER_RANGES_PROP) if obj.data.shape_keys else None
+    return stored.to_dict() if stored is not None else {}
+
+
+def remember_slider_range(obj, shape_key):
+    """Keep a shapekey's slider range before it is widened (once per key), for the export."""
+    original = original_slider_ranges(obj)
+    if shape_key.name not in original:
+        original[shape_key.name] = [shape_key.slider_min, shape_key.slider_max]
+        obj.data.shape_keys[ORIGINAL_SLIDER_RANGES_PROP] = original
+
+
+def set_shape_key_slider_range(shape_key, slider_min, slider_max):
+    """Set a shapekey's slider range. Blender keeps min below max, so the order matters."""
+    if slider_min >= shape_key.slider_max:
+        shape_key.slider_max = slider_max
+        shape_key.slider_min = slider_min
+    else:
+        shape_key.slider_min = slider_min
+        shape_key.slider_max = slider_max
+
+
 def create_shapekeys_from_pkl_shapedirs(data, obj):
     """
     Create shapekeys from shapedirs stored in pkl data.
@@ -402,23 +479,21 @@ def create_shapekeys_from_pkl_shapedirs(data, obj):
     if not obj.data.shape_keys:
         obj.shape_key_add(name="Basis")
 
-    # PCA-derived betas can fall well outside Blender's default 0..1 slider range.
-    # Widen the range so animation imports load weights verbatim instead of clipping.
-    pkl_shape_key_slider_min = -10.0
-    pkl_shape_key_slider_max = 10.0
+    # Names and slider ranges as they were in Blender at export ("shape_names",
+    # "shape_slider_ranges"). Files written before these keys existed fall back to
+    # Shape_<i> and a wide range.
+    names, slider_ranges = stored_shape_key_names_and_ranges(data, num_shapekeys)
 
     # Create shapekeys from shapedirs
     for i in range(num_shapekeys):
-        shape_key_name = f"Shape_{i}"
-        shape_key = obj.shape_key_add(name=shape_key_name)
+        shape_key = obj.shape_key_add(name=names[i])
 
         # Apply displacements from shapedirs
         for vert_index in range(num_vertices):
             displacement = shapedirs[vert_index, :, i]
             shape_key.data[vert_index].co = base_vertices[vert_index] + displacement
 
-        shape_key.slider_min = pkl_shape_key_slider_min
-        shape_key.slider_max = pkl_shape_key_slider_max
+        set_shape_key_slider_range(shape_key, *slider_ranges[i])
         shape_key.value = 0.0
 
     # Create covariance matrix and mean betas
@@ -568,12 +643,38 @@ def export_smpl_model(obj, export_path, pkl_data=None, report=None):
 
     # Update "shapedirs" with the content of the shapekeys
     num_vertices = len(updated_vertices)
+    # "shape_names" and "shape_slider_ranges" belong to the columns of "shapedirs"; drop
+    # the ones inherited from the loaded .pkl so they can never describe other shapekeys.
+    pkl_data.pop("shape_names", None)
+    pkl_data.pop("shape_slider_ranges", None)
     try:
-        num_shapekeys = len(obj.data.shape_keys.key_blocks) - 1  # Exclude the "Basis" shape key
+        shape_key_blocks = obj.data.shape_keys.key_blocks[1:]  # Exclude the "Basis" shape key
+        num_shapekeys = len(shape_key_blocks)
         shapedirs = np.zeros((num_vertices, 3, num_shapekeys))  # add 1 for one base shapekey
-        for i, shape_key in enumerate(obj.data.shape_keys.key_blocks[1:], start=0):  # Exclude the "Basis" shape key
+        for i, shape_key in enumerate(shape_key_blocks):
             for j, vert in enumerate(shape_key.data):
                 shapedirs[j, :, i] = np.array(vert.co) - updated_vertices[j]
+        # Keep each shapekey's name and slider range, so that importing the exported
+        # .pkl on its own gives the shapekeys back as they are here. A slider that
+        # "Import Inference Animation" widened is exported with the range it had before.
+        original = original_slider_ranges(obj)
+        pkl_data["shape_names"] = [shape_key.name for shape_key in shape_key_blocks]
+        pkl_data["shape_slider_ranges"] = np.array(
+            [
+                original.get(shape_key.name, [shape_key.slider_min, shape_key.slider_max])
+                for shape_key in shape_key_blocks
+            ],
+            dtype=np.float32,
+        ).reshape(num_shapekeys, 2)
+        num_widened = sum(shape_key.name in original for shape_key in shape_key_blocks)
+        if num_widened:
+            msg = (
+                f"{num_widened} shapekey slider(s) were widened by Import Inference Animation: "
+                "exported the ranges they had before"
+            )
+            print(msg)
+            if report is not None:
+                report({"WARNING"}, msg)
     except AttributeError:
         print("No shapekeys found.")
         shapedirs = np.zeros((num_vertices, 3))

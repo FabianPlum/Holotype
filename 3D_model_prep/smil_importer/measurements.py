@@ -242,8 +242,9 @@ def export_joint_distances(context, filepath):
 
             # Calculate scaling factor if reference data is available
             scaling_factor = 1.0
-            # Clean the key name as it may contain file endings
-            key_name = key.name.split(".")[0]
+            # Clean the key name as it may contain file endings (a full name that is in the
+            # reference data is kept: specimen labels can hold dots, e.g. "Atta_sp._01")
+            key_name = key.name if key.name in (reference_measurements or {}) else key.name.split(".")[0]
 
             if reference_joint_pair and reference_measurements and key_name in reference_measurements:
                 # Find the distance between reference joints for this shape key
@@ -455,8 +456,9 @@ def export_mesh_measurements(context, filepath):
 
                 # Calculate scaling factor if reference data is available
                 scaling_factor = 1.0
-                # Clean the key name as it may contain file endings
-                key_name = key.name.split(".")[0]
+                # Clean the key name as it may contain file endings (a full name that is in
+                # the reference data is kept: specimen labels can hold dots)
+                key_name = key.name if key.name in (reference_measurements or {}) else key.name.split(".")[0]
 
                 if (
                     reference_joint_pair
