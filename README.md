@@ -473,5 +473,7 @@ Please create a pull request or submit an issue if you would like to contribute.
 
 The code in this repository is released under the [MIT License](LICENSE). Datasets released alongside it carry the licence stated where each is released; data derived from third-party sources keep the terms of their source.
 
+The ant template models in `3D_model_prep/` (`OmniAnt_25PCs_joint_limited.pkl`, `SMIL_OmniAnt.pkl`, `SMIL_unposed.pkl`) are not under the MIT License: they were built partly from artist-made models that may be used for research, and are shared for research use only. Shape models built from them carry the same terms. See [3D_model_prep/MODEL_LICENSE.md](3D_model_prep/MODEL_LICENSE.md).
+
 THIS SOFTWARE AND ANNOTATIONS ARE PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
