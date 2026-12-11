@@ -36,8 +36,11 @@ class SMPLProperties(bpy.types.PropertyGroup):
 
     clean_mesh: bpy.props.BoolProperty(
         name="Auto Clean-up Mesh",
-        description="Merges overlapping vertices and removes inward facing faces",
-        default=True,
+        description=(
+            "Merges overlapping vertices and removes inward facing faces. Changes the vertex count, so the mesh no "
+            "longer matches the model's joint regressor and weights; leave off for exported shape models"
+        ),
+        default=False,
     )
 
     merging_threshold: bpy.props.FloatProperty(
@@ -46,7 +49,14 @@ class SMPLProperties(bpy.types.PropertyGroup):
         default=0.001,
     )
 
-    symmetrise: bpy.props.BoolProperty(name="Symmetrise", description="Symmetrise the model", default=True)
+    symmetrise: bpy.props.BoolProperty(
+        name="Symmetrise",
+        description=(
+            "Mirrors the *_r side onto the other side. Only for models whose basis mesh is mirror-symmetric, such as "
+            "the template; a PCA model built from registered meshes is changed by it"
+        ),
+        default=False,
+    )
 
     # Add property for separate PCAs
     separate_pcas: bpy.props.BoolProperty(
