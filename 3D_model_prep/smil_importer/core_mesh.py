@@ -384,25 +384,37 @@ def find_nearest_neighbors(vertices, joint_locations, n):
     Args:
         vertices (np.ndarray): Array of vertex positions with shape (num_vertices, 3)
         joint_locations (np.ndarray): Array of joint positions with shape (num_joints, 3)
-        n (int): Number of nearest vertices to consider for each joint
+        n (int): Maximum number of nearest vertices to consider for each joint
 
     Returns:
         tuple: (nearest_indices, nearest_weights)
             - nearest_indices (np.ndarray): Indices of n nearest vertices for each joint,
-              shape (num_joints, n)
+              shape (num_joints, min(n, num_vertices))
             - nearest_weights (np.ndarray): Normalized weights for each nearest vertex,
-              shape (num_joints, n), where weights sum to 1 for each joint
+              shape (num_joints, min(n, num_vertices)), where weights sum to 1 for each joint
     """
+    n = min(n, len(vertices))
+    if n < 1:
+        raise ValueError("Nearest-neighbor weights require at least one vertex and n >= 1.")
+
     nearest_indices = np.zeros((len(joint_locations), n), dtype=np.int32)
     nearest_weights = np.zeros((len(joint_locations), n), dtype=np.float32)
     for i, joint_loc in enumerate(joint_locations):
         distances = np.linalg.norm(vertices - joint_loc, axis=1)
         # get indices of n nearest vertices (argpartition is also fast as not the whole array is sorted here)
-        nearest_indices[i] = np.argpartition(distances, n)[:n]
+        if n == len(vertices):
+            nearest_indices[i] = np.arange(n)
+        else:
+            nearest_indices[i] = np.argpartition(distances, n)[:n]
         # get the distances (slice array) of the n nearest vertices
         nearest_distances = distances[nearest_indices[i]]
-        # the weight is the inverse of the distance
-        weights = 1.0 / nearest_distances
+        # A coincident vertex needs no interpolation. Share weight equally
+        # between coincident vertices, rather than normalizing infinities.
+        coincident = nearest_distances == 0
+        if np.any(coincident):
+            weights = coincident.astype(np.float32)
+        else:
+            weights = 1.0 / nearest_distances
         # normalize the weights so they sum to 1
         weights /= weights.sum()
         nearest_weights[i] = weights
